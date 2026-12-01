@@ -13,6 +13,12 @@
 - 游戏进程以管理员权限运行：非管理员进程对游戏窗口 PostMessage/WGC 都会被系统拒绝（UIPI）。
 - GUI 与开发用 MCP 运行时都必须以管理员启动；`start_gui.py` 会自动请求 UAC 提权。
 - 开发 MCP：`.venv\Scripts\python.exe start_mcp.py`（同样需要提权），连接信息在 `logs/mcp/connections/`。
+- 任务入口统一预启动：`tasks/launcher.py` 的 `AutoStartGameTask` 以 `enable_after_start` 注册，
+  任何任务启动（GUI 点开始、`-t` 参数一条龙、自动启动）都会先于目标任务执行：
+  `NexusAnima.exe` 进程不存在时调用 `LauncherTask.run()` 走启动器拉起链路
+  （launcher.exe → 开始游戏 → 登录页点击 → 主世界 HUD 确认），已存在则直接跳过；
+  拉起失败会禁用同批待跑任务，不允许后续任务在无窗口状态下空跑。
+  `windows.start_exe` 保持 `False`（框架直启 exe 会绕过启动器与登录）。
 
 ## 窗口交互与抓帧
 

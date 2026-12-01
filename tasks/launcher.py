@@ -39,6 +39,39 @@ LAUNCHER_CAPTURE_CONFIG = {
 }
 
 
+class AutoStartGameTask(BaseTask):
+    """任务启动前确保游戏已打开：enable_after_start 会在任何任务之前先执行它。"""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.name = "自动拉起游戏"
+        self.description = "任务开始前检查游戏进程：未打开时用启动器拉起并进入主世界，已打开则跳过"
+        self.enable_after_start = True
+
+    def run(self):
+        if not is_admin():
+            raise TaskDisabledException(
+                "游戏进程以管理员权限运行，本程序必须以管理员身份启动才能操作游戏窗口（右键程序 → 以管理员身份运行）")
+        launcher = self.get_task_by_class(LauncherTask)
+        if launcher is None:
+            raise TaskDisabledException("启动任务未注册，无法自动拉起游戏")
+        if launcher._find_process(GAME_EXE):
+            self.log_info("游戏已在运行，跳过自动拉起")
+            return
+        self.log_info("未检测到游戏进程，交给启动任务用启动器拉起")
+        try:
+            launcher.run()
+        except Exception:
+            self._abort_pending_tasks()
+            raise
+
+    def _abort_pending_tasks(self):
+        # 拉起失败后同批任务继续跑只会无窗口重复超时，直接停掉
+        for task in list(self.executor.onetime_tasks):
+            if task is not self and task.enabled:
+                task.disable()
+
+
 class LauncherTask(BaseTask):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)

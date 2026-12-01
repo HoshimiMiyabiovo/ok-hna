@@ -43,6 +43,7 @@ config = {
     },
     "onetime_tasks": [
         ["tasks.launcher", "LauncherTask"],
+        ["tasks.launcher", "AutoStartGameTask"],
         ["tasks.daily", "DailyActivityTask"],
         ["tasks.welfare", "WelfareTask"],
     ],
