@@ -25,11 +25,15 @@
 - 2026-11-27 实机（0.75.2 热更 build R3158452）：游戏内 UI 已忽略 PostMessage 注入
   （F3 图标/F3 快捷键、面板签页/领取点击全部无效），必须用 `Pynput` 真实输入，且游戏窗口必须在前台；
   后台时 `should_capture()` 返回 False，既不抓帧也不点击。
-- 启动/设备准备阶段仍用 `PostMessage`：MCP 的 `_prepare_device` 在任务聚焦前执行，
+- 启动/设备准备阶段必须保持 `PostMessage`：MCP 的 `_prepare_device` 在任务聚焦前执行，
   若此时已是 Pynput，会因窗口不在前台报 “Selected capture method is not supported”。
-  `config.py` 顶层 interaction 保持 `["PostMessage", "Pynput"]`；
-  `tasks/launcher.py` 的 `GAME_CAPTURE_CONFIG` / `LAUNCHER_CAPTURE_CONFIG` 在进入游戏阶段切 `"Pynput"`，
-  `_attach_game` / `_enter_game` / 日常任务启动时会 `bring_to_front()`。
+  无界面冷启动（GameAuto module runner / `-t`，游戏未运行）还要靠它过框架的取首帧：
+  窗口不存在时 Pynput 的 `should_capture()` 为 False，`TaskExecutor.sleep` 不计时，
+  第一个任务永远轮不到执行（2026-11-29/30 实机 12 分钟停滞）。所以 `config.py` 顶层
+  interaction 只列 `["PostMessage"]`，并在导入时把 `configs/devices.json` 里记住的
+  `"Pynput"` 重置回 `PostMessage`（框架的 `set_interaction` 在配置值已相同时会跳过切换）；
+  游戏内由 `tasks/launcher.py` 的 `GAME_CAPTURE_CONFIG` / `LAUNCHER_CAPTURE_CONFIG`
+  在进入游戏阶段切 `"Pynput"`，`_attach_game` / `_enter_game` / 日常任务启动时会 `bring_to_front()`。
 - 前台独占：任务运行期间不要抢焦点或操作键鼠；用户切走窗口后点击会被跳过、抓帧停止，
   任务必须失败或等待，不允许“点了就算成功”。
 - `device_manager.ensure_capture()` 的 `windows.interaction` 只能传字符串（如 `"Pynput"`）；
@@ -47,8 +51,13 @@
 - 右下 HUD 图标会随功能解锁整体左移（2026-11-26 实机：F4 解锁后 F3 从 x≈1561 移到 x≈1460，1920 宽基准）。
   F3 特征标注在实机帧 `in_game_main_world_hud.png`，搜索时必须带水平方差（0.06/垂直 0.02）。
 - 「下载完成，需要重启客户端」弹窗（热更后出现）：`确认` 按钮实测不可交互（PostMessage 与真实鼠标均无效）；
-  正确处理是 `WM_CLOSE` 优雅关闭客户端后重启 exe，补丁在下次启动生效——重启后版本号会变化且登录流程正常。
+  正确处理是 `WM_CLOSE` 关闭客户端后等旧进程自行退出（补丁可能在退出阶段落盘，最长等 300s），
+  再经 `launcher.exe`「开始游戏」重新拉起——不要直启 `NexusAnima.exe`，那会绕开启动器的更新流程（2026-12-02 实机）。
   启动任务对此自动处理，连续重启上限 2 次。
+- 进程级等待（等客户端退出、等启动器/游戏进程）不能用 `self.sleep`：Pynput 下窗口不存在时
+  `should_capture()` 为 False，`TaskExecutor.sleep` 会一直等前台窗口而不计时（2026-12-02 实机 WM_CLOSE 后
+  `sleep(2)` 永久阻塞 721s，被外部日志停滞熔断误杀）。`launcher.py` 统一用 `_safe_sleep`（check_enabled + time.sleep），
+  等待期间每 30s 打心跳日志；启动器更新阶段最长等 900s，更新完成后才点「开始游戏」。
 - F3 面板：优先按 `F3` 快捷键（0.75.2 实机稳定）；图标模板 `main_world_f3_menu` 仅兜底，
   模板框含左侧留白，图标中心约在框宽 72% 处（2026-11-27 实机箱 x=1460 时点中心 1489 会落空）。
   面板 header OCR 命中 `日常活跃` / `打卡项目`；左侧签页：打卡项目（绿日历）/ 日常活跃（绿花朵，
@@ -66,6 +75,9 @@
   左栏 `基础材料` / `心识领悟` 是页签。点右上 X 会关闭整个 F3 面板回主世界，回日常优先点左侧「日常活跃」。
 - 作战准备界面（从精力商店某一行「前往」进入）：OCR `挑战次数` 作锚点，左上角是该项体力任务名；
   `+` 用模板 `battle_count_plus`，`挑战` 用模板 `battle_challenge`，按钮上的数字是本次消耗（20/次，拉满 6 次=120）。
+- 未首通的难度页（2026-12-01 实机：商店行落在难度 II）：`挑战次数` 那一格被灰条 `首次通关后解锁连续挑战` 取代，
+  没有 `+` 可点，必须按 `FIRST_CLEAR_LOCK_REGION` 识别出来，再点关卡页左侧难度节点列（x≈0.035，节点 I 中心 y≈0.152）
+  切回已首通的难度 I 走批量链路；切完仍看不到 `挑战次数` 就报错（难度 I 也没首通的情况），不允许当成作战界面硬打。
 - 阵容界面（点「挑战」之后才出现，点它才开始打）：OCR `开始对决`（右下 x0.85-1.0 / y0.93-1.0）或模板 `battle_start_duel`；
   阵容用默认的，别再动编队。点「开始对决」后若弹出
   `推荐精灵等级为X级…是否确认继续挑战`，必须点弹窗里的 `确认` 才会开打（脚本按 0.45-0.72 / 0.60-0.69 区域找）。

@@ -7,6 +7,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from PIL import Image
+
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -15,9 +17,9 @@ from config import config
 from ok.feature.Box import Box
 from ok.test.TaskTestCase import TaskTestCase
 from tasks.daily import (BATTLE_RESULT_PATTERN, BLANK_CLOSE_PATTERN, BUTTON_LABELS, CONFIRM_PATTERN,
-                          DUEL_BUTTON_REGION, DUEL_PATTERN, EXIT_PATTERN, LEVEL_CONFIRM_REGION,
-                          LEVEL_WARNING_PATTERN, MILESTONE_CHEST_Y, STAMINA_BATTLE_REGION,
-                          STAMINA_CARD_PATTERN, DailyActivityTask)
+                          DIFFICULTY_FIRST_NODE_POINT, DUEL_BUTTON_REGION, DUEL_PATTERN, EXIT_PATTERN,
+                          FIRST_CLEAR_LOCK_PATTERN, LEVEL_CONFIRM_REGION, LEVEL_WARNING_PATTERN,
+                          MILESTONE_CHEST_Y, STAMINA_BATTLE_REGION, STAMINA_CARD_PATTERN, DailyActivityTask)
 from tasks.welfare import WelfareTask
 
 PAGE1 = 'in_game_daily_activity_1.png'
@@ -30,6 +32,7 @@ LIVE_HUD = 'in_game_main_world_hud.png'
 SHOP_MATERIAL = 'in_game_stamina_shop_material.png'
 SHOP_MIND = 'in_game_stamina_shop_mind.png'
 BATTLE = 'in_game_battle_prepare.png'
+FIRST_CLEAR_LOCK = 'in_game_stamina_first_clear_lock.png'
 LINEUP = 'in_game_battle_lineup.png'
 LEVEL_WARNING = 'in_game_battle_level_warning.png'
 RESULT = 'in_game_battle_result.png'
@@ -232,6 +235,65 @@ class TestDailyActivity(TaskTestCase):
         self.assertIsNotNone(self.task.find_one('battle_challenge', threshold=0.8), '「挑战」按钮模板应命中')
         self.assertIsNotNone(self.task.find_one('battle_count_plus', threshold=0.8), '「+」按钮模板应命中')
 
+    def test_first_clear_lock_screen(self):
+        self._set(FIRST_CLEAR_LOCK)
+        self.assertTrue(self.task._is_first_clear_locked(),
+                        '未首通难度页应识别到「首次通关后解锁连续挑战」')
+        self.assertFalse(self.task._is_battle_prepare_open(), '未首通页没有「挑战次数」，不能当作战准备界面')
+        self.assertFalse(self.task._is_level_warning(), '灰条文案不能被当成等级不足弹窗')
+        self.assertFalse(self.task._is_stamina_shop_open())
+        self.assertFalse(self.task._is_duel_lineup())
+        self.assertIn('勤劳致富的仙令', self.task._read_battle_header())
+        self.assertEqual(self.task._read_battle_cost(), 20, '未首通页的「挑战」按钮消耗应可读')
+
+    def test_first_clear_lock_absent_elsewhere(self):
+        for name in (BATTLE, SHOP_MATERIAL, SHOP_MIND, LINEUP, RESULT, LEVEL_WARNING, PAGE3):
+            self._set(name)
+            self.assertFalse(self.task._is_first_clear_locked(), f'{name} 不应识别成未首通锁定页')
+
+    def test_first_clear_lock_pattern(self):
+        self.assertTrue(FIRST_CLEAR_LOCK_PATTERN.search('首次通关后解锁连续挑战'))
+        self.assertFalse(FIRST_CLEAR_LOCK_PATTERN.search('推荐精灵等级为10级，是否确认继续挑战'),
+                         '等级不足弹窗文案不能被当成未首通锁定')
+
+    def test_difficulty_first_node_point(self):
+        image = Image.open(ROOT / 'ok_templates' / FIRST_CLEAR_LOCK).convert('RGB')
+        width, height = image.size
+        px, py = int(width * DIFFICULTY_FIRST_NODE_POINT[0]), int(height * DIFFICULTY_FIRST_NODE_POINT[1])
+        self.assertLess(px, int(width * 0.10), '难度节点列在屏幕左侧 10% 内')
+        self.assertLess(py, int(height * 0.19), '点击点不能低到难度 II 的气泡')
+        dark = [(i, j) for j in range(int(height * 0.10), int(height * 0.22))
+                for i in range(int(width * 0.10)) if sum(image.getpixel((i, j))) < 300]
+        xs, ys = [p[0] for p in dark], [p[1] for p in dark]
+        self.assertTrue(min(xs) <= px <= max(xs) and min(ys) <= py <= max(ys),
+                        f'点击点 ({px},{py}) 必须落在难度 I 深色气泡 {min(xs)}-{max(xs)}/{min(ys)}-{max(ys)} 内')
+
+    def test_ensure_battle_prepare_keeps_shop_cost_when_unlocked(self):
+        row = {'title': '勤劳致富的仙令', 'cost': 20}
+        with mock.patch.object(self.task, '_wait_until', return_value=True), \
+                mock.patch.object(self.task, 'click') as click:
+            self.assertEqual(self.task._ensure_battle_prepare(row), 20)
+        click.assert_not_called()
+
+    def test_ensure_battle_prepare_clicks_first_node_when_locked(self):
+        self._set(FIRST_CLEAR_LOCK)
+        row = {'title': '勤劳致富的仙令', 'cost': 20}
+        with mock.patch.object(self.task, '_wait_until', side_effect=[False, True]), \
+                mock.patch.object(self.task, 'click') as click, \
+                mock.patch.object(self.task, 'screenshot'):
+            self.assertEqual(self.task._ensure_battle_prepare(row), 20)
+        self.assertEqual(click.call_args.args, DIFFICULTY_FIRST_NODE_POINT, '未首通时应点左侧难度节点 I')
+
+    def test_ensure_battle_prepare_fails_when_first_node_also_locked(self):
+        from ok import TaskDisabledException
+        self._set(FIRST_CLEAR_LOCK)
+        row = {'title': '勤劳致富的仙令', 'cost': 20}
+        with mock.patch.object(self.task, '_wait_until', return_value=False), \
+                mock.patch.object(self.task, 'click'), \
+                mock.patch.object(self.task, 'screenshot'):
+            with self.assertRaises(TaskDisabledException):
+                self.task._ensure_battle_prepare(row)
+
     def test_daily_stamina_card_button_box(self):
         self._set(PAGE3)
         cards = {card['title']: card for card in self.task._parse_cards()}
@@ -311,7 +373,7 @@ class TestDailyActivity(TaskTestCase):
         shot.assert_called_once()
 
     def test_new_templates_hide_account_uid(self):
-        for name in (PAGE3, SHOP_MATERIAL, SHOP_MIND, BATTLE, LINEUP, LEVEL_WARNING, RESULT, MILESTONE):
+        for name in (PAGE3, SHOP_MATERIAL, SHOP_MIND, BATTLE, FIRST_CLEAR_LOCK, LINEUP, LEVEL_WARNING, RESULT, MILESTONE):
             self._set(name)
             texts = [box.name for box in self.task.ocr(box=self.task.box_of_screen(0, 0.93, 1, 1.0))]
             self.assertFalse([text for text in texts if 'UID' in text.upper()], f'{name} 底栏仍能读出 UID: {texts}')

@@ -91,6 +91,8 @@ BUTTON_GO = "前往"
 STAMINA_CARD_PATTERN = re.compile(r"消耗\s*\d+\s*精力")
 SHOP_TITLE_PATTERN = re.compile(r"勤劳是福")
 BATTLE_COUNT_PATTERN = re.compile(r"挑战次数")
+# 未首通的难度把「挑战次数」那一格换成这条灰条，没有 +/- 可点
+FIRST_CLEAR_LOCK_PATTERN = re.compile(r"首次通关后解锁连续挑战")
 CHALLENGE_PATTERN = re.compile(r"^挑战$")
 DUEL_PATTERN = re.compile(r"开始对决")
 STAMINA_PATTERN = re.compile(r"(\d+)\s*/\s*(\d+)")
@@ -113,6 +115,9 @@ BATTLE_BUTTON_REGION = (0.70, 0.86, 0.98, 0.98)
 STAMINA_PANEL_REGION = (0.72, 0.10, 0.85, 0.18)
 STAMINA_BATTLE_REGION = (0.82, 0.005, 0.94, 0.07)
 DUEL_BUTTON_REGION = (0.85, 0.93, 1.0, 1.0)
+FIRST_CLEAR_LOCK_REGION = (0.75, 0.838, 0.982, 0.878)
+# 关卡页左侧 I~VII 难度节点列（实测 1920x1080 两帧：难度I 选中与难度II 选中）
+DIFFICULTY_FIRST_NODE_POINT = (0.035, 0.152)
 
 
 def normalize_title(text):
@@ -599,12 +604,11 @@ class DailyActivityTask(BaseTask):
         if not self._wait_until(self._is_stamina_shop_open, 6):
             self._raise_with_evidence('点击「消耗精力」的「前往」后没有进入「勤劳是福」精力商店')
         row = self._open_shop_row()
-        if not self._wait_until(self._is_battle_prepare_open, 10):
-            self._raise_with_evidence(f"从「{row['title']}」进入作战失败，未识别到「挑战次数」界面")
+        unit_cost = self._ensure_battle_prepare(row)
         header = self._read_battle_header()
         if header and normalize_title(row['title']) not in normalize_title(header):
             self.log_warning(f"作战界面标题「{header}」与所选体力任务「{row['title']}」不一致")
-        cost = self._maximize_battle_count(row['cost'], current, target)
+        cost = self._maximize_battle_count(unit_cost, current, target)
         stamina_before = self._read_stamina(STAMINA_BATTLE_REGION)
         self.log_info(f"本轮计划消耗 {cost} 精力，作战前体力 {stamina_before}")
         self._click_challenge()
@@ -615,6 +619,23 @@ class DailyActivityTask(BaseTask):
         self.screenshot('daily_battle_finished')
         self._return_to_daily_panel()
         self._verify_battle_round(card, current, cost, stamina_before)
+
+    def _ensure_battle_prepare(self, row):
+        # 精力商店某一行「前往」落在哪个难度是游戏自己记的；未首通的难度没有「挑战次数」，
+        # 只有灰条「首次通关后解锁连续挑战」，此时改点左侧难度节点 I 走已解锁的批量链路。
+        if self._wait_until(self._is_battle_prepare_open, 10):
+            return row['cost']
+        if not self._is_first_clear_locked():
+            self._raise_with_evidence(f"从「{row['title']}」进入作战失败，未识别到「挑战次数」界面")
+        self.log_warning(f"「{row['title']}」当前难度未首通（写着「首次通关后解锁连续挑战」），改点左侧难度节点 I")
+        self.screenshot('daily_first_clear_locked')
+        self.click(*DIFFICULTY_FIRST_NODE_POINT, after_sleep=1.5)
+        if not self._wait_until(self._is_battle_prepare_open, 8):
+            self._raise_with_evidence('点左侧难度节点 I 后仍没有「挑战次数」界面，难度 I 可能同样未首通')
+        page_cost = self._read_battle_cost()
+        if page_cost and row['cost'] and page_cost != row['cost']:
+            self.log_warning(f"难度 I 单次消耗 {page_cost} 与商店行标注的 {row['cost']} 不一致，按界面读数规划")
+        return page_cost or row['cost']
 
     def _maximize_battle_count(self, unit_cost, current, target):
         plus = self.find_one(SHOP_PLUS_FEATURE, threshold=0.8)
@@ -900,6 +921,8 @@ class DailyActivityTask(BaseTask):
     def _is_battle_prepare_open(self):
         return bool(self.ocr(box=self.box_of_screen(*BATTLE_COUNT_REGION), match=BATTLE_COUNT_PATTERN))
 
+    def _is_first_clear_locked(self):
+        return bool(self.ocr(box=self.box_of_screen(*FIRST_CLEAR_LOCK_REGION), match=FIRST_CLEAR_LOCK_PATTERN))
 
     def _close_panel(self):
         for _ in range(5):

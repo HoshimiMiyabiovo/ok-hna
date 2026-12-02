@@ -17,6 +17,11 @@ MAIN_WORLD_FEATURES = ("main_world_bag", "main_world_esc_badge")
 MAIN_WORLD_THRESHOLD = 0.70
 MAX_CLIENT_RESTARTS = 2
 WM_CLOSE = 0x0010
+HEARTBEAT_INTERVAL = 30
+# 热更补丁可能在旧客户端退出阶段才落盘（2026-12-02 实机 WM_CLOSE 后进程存活数分钟）
+CLIENT_EXIT_TIMEOUT = 300
+# 启动器更新耗时不可预估，期间靠心跳日志避免被外部日志停滞熔断误杀
+UPDATE_WAIT_TIMEOUT = 900
 
 GAME_CAPTURE_CONFIG = {
     "windows": {
@@ -91,17 +96,23 @@ class LauncherTask(BaseTask):
             self._enter_game(already_running=True)
             return
 
+        self._launch_game_from_launcher()
+        self._attach_game()
+        self._enter_game()
+
+    def _launch_game_from_launcher(self):
+        if self._find_process(GAME_EXE):
+            self.log_info("检测到游戏进程已自行重启，直接接管")
+            return
         self._start_launcher()
-        if not self._wait_process(LAUNCHER_EXE, 120):
+        if not self._wait_process(LAUNCHER_EXE, 120, "启动器进程"):
             raise TaskDisabledException("等待启动器进程超时")
         self._ensure_capture(LAUNCHER_CAPTURE_CONFIG)
         self._click_start()
 
-        self.log_info("等待游戏进程启动")
-        if not self._wait_process(GAME_EXE, 600):
+        self.log_info("等待游戏进程启动（如有热更补丁会先应用）")
+        if not self._wait_process(GAME_EXE, 600, "游戏进程"):
             raise TaskDisabledException("等待游戏进程超时，请确认启动器已登录且没有卡在更新")
-        self._attach_game()
-        self._enter_game()
 
     def _attach_game(self):
         self._ensure_capture(GAME_CAPTURE_CONFIG)
@@ -171,23 +182,19 @@ class LauncherTask(BaseTask):
         self.ocr(log=True)
         process = self._find_process(GAME_EXE)
         if process is None:
-            raise TaskDisabledException("客户端要求重启，但找不到游戏进程")
-        try:
-            exe_path = process.exe()
-        except (psutil.NoSuchProcess, psutil.AccessDenied) as exc:
-            raise TaskDisabledException(f"客户端要求重启，但读取游戏路径失败: {exc}")
-        self.log_info(f"客户端提示需要重启应用更新，关闭并重启: {exe_path}")
-        self._close_game_window()
-        if not self._wait_process_gone(GAME_EXE, 20):
-            process = self._find_process(GAME_EXE)
-            if process is not None:
-                process.terminate()
-            if not self._wait_process_gone(GAME_EXE, 15):
-                raise TaskDisabledException("关闭游戏进程失败，无法应用客户端更新")
-        if not execute(exe_path):
-            raise TaskDisabledException(f"重启游戏失败: {exe_path}")
-        if not self._wait_process(GAME_EXE, 180):
-            raise TaskDisabledException("等待游戏重启进程超时")
+            self.log_info("客户端要求重启更新，但进程已退出，直接经启动器重新拉起")
+        else:
+            pid = process.pid
+            self.log_info(f"客户端提示需要重启应用更新（PID {pid}），关闭客户端等待补丁落盘")
+            self._close_game_window()
+            if not self._wait_pid_gone(pid, CLIENT_EXIT_TIMEOUT):
+                self.log_info("旧客户端未在限时内退出，强制结束进程")
+                self._terminate_pid(pid)
+                if not self._wait_pid_gone(pid, 15):
+                    raise TaskDisabledException("关闭游戏进程失败，无法应用客户端更新")
+            self.log_info("旧客户端已退出")
+        # 补丁由启动器在下次启动时应用，直启 NexusAnima.exe 会绕开更新流程
+        self._launch_game_from_launcher()
         self._attach_game()
         self.log_info("客户端已重启，继续进入游戏")
 
@@ -199,15 +206,45 @@ class LauncherTask(BaseTask):
                 win32gui.PostMessage(hwnd, WM_CLOSE, 0, 0)
             except Exception as exc:
                 self.log_info(f"WM_CLOSE 发送失败: {exc}")
-        self.sleep(2)
+        self._safe_sleep(2)
 
-    def _wait_process_gone(self, exe_name, timeout):
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            if not self._find_process(exe_name):
+    def _safe_sleep(self, seconds):
+        # Pynput 下窗口不存在时 should_capture() 为 False，TaskExecutor.sleep 只在前台才计时，
+        # 会无限阻塞（2026-12-02 实机 WM_CLOSE 后 sleep(2) 卡死 721s）；进程级等待改用本方法，
+        # check_enabled 保证任务被外部停止时仍能中断
+        deadline = time.time() + seconds
+        while True:
+            self.executor.check_enabled()
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                return
+            time.sleep(min(0.5, remaining))
+
+    def _wait_pid_gone(self, pid, timeout):
+        start = time.time()
+        next_log = start + HEARTBEAT_INTERVAL
+        while time.time() - start < timeout:
+            if not self._pid_running(pid):
                 return True
-            self.sleep(1)
+            now = time.time()
+            if now >= next_log:
+                next_log = now + HEARTBEAT_INTERVAL
+                self.log_info(f"等待客户端退出以应用补丁，已等待 {int(now - start)}s")
+            self._safe_sleep(1)
         return False
+
+    def _pid_running(self, pid):
+        try:
+            process = psutil.Process(pid)
+            return (process.name() or "").lower() == GAME_EXE.lower()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            return False
+
+    def _terminate_pid(self, pid):
+        try:
+            psutil.Process(pid).terminate()
+        except (psutil.NoSuchProcess, psutil.AccessDenied) as exc:
+            self.log_info(f"结束游戏进程失败: {exc}")
 
     def _raise_enter_game_failed(self, reason):
         self.screenshot("enter_game_failed")
@@ -225,23 +262,48 @@ class LauncherTask(BaseTask):
         if not execute(launcher_path):
             raise TaskDisabledException(f"启动器启动失败: {launcher_path}")
 
-    def _click_start(self, timeout=180):
+    def _click_start(self, timeout=180, update_timeout=UPDATE_WAIT_TIMEOUT):
         self.log_info("在启动器中查找「开始游戏」按钮")
         self.hwnd.bring_to_front()
         start = time.time()
-        while time.time() - start < timeout:
+        update_seen_at = None
+        last_update_log = 0.0
+        while True:
+            if update_seen_at is None:
+                if time.time() - start >= timeout:
+                    raise TaskDisabledException("启动器未找到「开始游戏」按钮，可能未登录或界面有变化")
+            elif time.time() - update_seen_at >= update_timeout:
+                raise TaskDisabledException(
+                    f"启动器更新游戏超过 {update_timeout}s 未完成，请手动确认更新状态")
+            # Pynput 下窗口不在前台时 next_frame 会卡在框架 sleep 上，先切前台再取帧
+            if not self.hwnd.is_foreground():
+                self.log_info("将启动器窗口切换到前台")
+                self.hwnd.bring_to_front()
+                self._safe_sleep(0.5)
+                continue
             self.next_frame()
             boxes = self.ocr(match=["开始游戏", "进入游戏"], log=True)
             if boxes:
                 box = max(boxes, key=lambda b: b.y)
+                if not self.hwnd.is_foreground():
+                    self.log_info("将启动器窗口切换到前台")
+                    self.hwnd.bring_to_front()
+                    self._safe_sleep(0.5)
+                    continue
                 self.log_info(f"点击启动器按钮: {box.name} {box}")
                 self.click(box, after_sleep=2)
                 return
-            update = self.ocr(match=["更新"], box=self.box_of_screen(0.55, 0.7, 1.0, 1.0), log=True)
+            update = self.ocr(match=["更新"], box=self.box_of_screen(0.55, 0.7, 1.0, 1.0))
             if update:
-                raise TaskDisabledException("启动器需要更新游戏，请先完成更新后再运行")
-            self.sleep(1)
-        raise TaskDisabledException("启动器未找到「开始游戏」按钮，可能未登录或界面有变化")
+                now = time.time()
+                if update_seen_at is None:
+                    update_seen_at = now
+                    last_update_log = now
+                    self.log_info("启动器正在更新游戏，等待更新完成后再点开始")
+                elif now - last_update_log >= HEARTBEAT_INTERVAL:
+                    last_update_log = now
+                    self.log_info(f"启动器更新进行中，已等待 {int(now - update_seen_at)}s")
+            self._safe_sleep(1)
 
     def _find_process(self, exe_name):
         for process in psutil.process_iter(["name"]):
@@ -252,12 +314,18 @@ class LauncherTask(BaseTask):
                 continue
         return None
 
-    def _wait_process(self, exe_name, timeout):
+    def _wait_process(self, exe_name, timeout, description=None):
+        description = description or exe_name
         start = time.time()
+        next_log = start + HEARTBEAT_INTERVAL
         while time.time() - start < timeout:
             if self._find_process(exe_name):
                 return True
-            self.sleep(2)
+            now = time.time()
+            if now >= next_log:
+                next_log = now + HEARTBEAT_INTERVAL
+                self.log_info(f"等待{description}启动，已等待 {int(now - start)}s")
+            self._safe_sleep(2)
         return False
 
     def _ensure_capture(self, capture_config, timeout=120):
@@ -271,7 +339,7 @@ class LauncherTask(BaseTask):
             except Exception as e:
                 last_error = e
                 self.log_info(f"切换截图目标失败，重试中: {e}")
-                self.sleep(2)
+                self._safe_sleep(2)
         raise TaskDisabledException(f"无法切换到目标窗口: {last_error}")
 
     def _wait_connection(self, timeout=30):
@@ -280,5 +348,5 @@ class LauncherTask(BaseTask):
             if self.executor.connected():
                 return
             self.executor.device_manager.refresh()
-            self.sleep(2)
+            self._safe_sleep(2)
         raise TaskDisabledException("游戏截图连接超时")
