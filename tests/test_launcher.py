@@ -146,6 +146,64 @@ class TestLauncherLoginPage(TaskTestCase):
         click_start.assert_called_once()
         self.assertEqual(wait_process.call_count, 2)
 
+    def test_launch_waits_for_ui_process_not_bootstrap_shell(self):
+        # 2026-12-03 实机事故回归：引导壳 launcher.exe 启动后 0.2s 就退，等它必然超时
+        # （当天整轮 2 分 5 秒白跑）；必须等真正带窗口的 HYP.exe
+        with mock.patch.object(LauncherTask, '_find_process', return_value=None), \
+                mock.patch.object(LauncherTask, '_start_launcher') as start_launcher, \
+                mock.patch.object(LauncherTask, '_ensure_capture'), \
+                mock.patch.object(LauncherTask, '_click_start'), \
+                mock.patch.object(LauncherTask, '_wait_process', side_effect=[True, True]) as wait_process:
+            self.task._launch_game_from_launcher()
+        start_launcher.assert_called_once()
+        waited_exe = wait_process.call_args_list[0].args[0]
+        self.assertEqual(waited_exe, launcher_module.LAUNCHER_UI_EXE)
+        self.assertEqual(waited_exe.lower(), 'hyp.exe')
+        self.assertNotEqual(waited_exe.lower(), launcher_module.LAUNCHER_BOOTSTRAP_EXE.lower())
+        self.assertEqual(wait_process.call_args_list[1].args[0], launcher_module.GAME_EXE)
+        # 同名启动器消歧：等待必须限定在本站安装根目录
+        self.assertEqual(wait_process.call_args_list[0].kwargs.get('exe_path_prefix'),
+                         self.task._launcher_root())
+
+    def test_launcher_capture_targets_ui_process_with_title(self):
+        windows = LAUNCHER_CAPTURE_CONFIG['windows']
+        self.assertEqual(windows['exe'], launcher_module.LAUNCHER_UI_EXE)
+        self.assertEqual(windows['exe'].lower(), 'hyp.exe')
+        # find_hwnd 对 str 标题做全等匹配，必须传编译后的正则才能容忍标题后缀
+        self.assertTrue(hasattr(windows['title'], 'search'))
+        self.assertTrue(windows['title'].search('崩坏：因缘精灵'))
+        self.assertTrue(windows['title'].search('崩坏：因缘精灵 - 更新中'))
+        self.assertIsNone(windows['title'].search('崩坏：星穹铁道'))
+
+    def test_start_launcher_reuses_running_ui_process(self):
+        with mock.patch.object(LauncherTask, '_find_process', return_value=object()) as find_process, \
+                mock.patch.object(launcher_module, 'execute') as launcher_execute:
+            self.task._start_launcher()
+        find_process.assert_called_once()
+        self.assertEqual(find_process.call_args.args[0], launcher_module.LAUNCHER_UI_EXE)
+        launcher_execute.assert_not_called()
+
+    def test_start_launcher_passes_game_argument(self):
+        with mock.patch.object(LauncherTask, '_find_process', return_value=None), \
+                mock.patch.object(launcher_module, 'execute', return_value=True) as launcher_execute:
+            self.task._start_launcher()
+        launcher_execute.assert_called_once()
+        passed = ' '.join(str(arg) for arg in launcher_execute.call_args.args)
+        self.assertIn('--game=abc_cn', passed)
+
+    def test_find_process_ignores_same_name_launcher_of_other_game(self):
+        # 星穹铁道的启动器也是 HYP.exe：按 exe 路径前缀限定在本站安装根目录才不误命中
+        def make_proc(name, exe):
+            proc = mock.Mock()
+            proc.info = {'name': name, 'exe': exe}
+            return proc
+
+        other = make_proc('HYP.exe', r'D:\Program Files\Game\miHoYo Launcher\1.0.0\HYP.exe')
+        own = make_proc('HYP.exe', r'H:\Program Files\Game\Nexus Anima\1.20.1.392\HYP.exe')
+        with mock.patch.object(launcher_module.psutil, 'process_iter', return_value=[other, own]):
+            found = self.task._find_process('HYP.exe', r'H:\Program Files\Game\Nexus Anima')
+        self.assertIs(found, own, '必须跳过其它游戏的同名启动器')
+
     def test_click_start_waits_through_launcher_update(self):
         start_box = types.SimpleNamespace(name="开始游戏", x=900, y=860, width=150, height=40)
         update_box = types.SimpleNamespace(name="更新", x=1600, y=980, width=80, height=30)

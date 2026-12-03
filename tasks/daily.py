@@ -19,6 +19,17 @@
 战斗是多波自动战斗（6 次约 6 分钟），结算界面为「挑战完成」，点「退出」回到作战准备。
 一场 6 次刚好 120 精力，同时把「赢得任意3场因缘对决」一起做掉，回来再扫一遍领取奖励。
 本轮作战以「体力数字下降 + 卡片进度前进」双向校验，任一不成立就落证据失败。
+
+「体力耗尽模式」（2026-12-02）对标 ok-ww 的树脂耗尽：不看日常目标进度，按面板右上角体力
+一直打，直到剩余体力不足一次作战（单次消耗，实测 20 精力）为止——能打几次打几次。
+该模式下：
+- 每轮可打次数 = 当前体力 // 单次消耗，再受「最多战斗次数」（单场上限）约束；
+- 日常卡片已完成（显示「已完成」、没有「前往」）时改从左侧第三个签页「勤劳是福」进入，
+  否则会出现「活跃度满了就不再清体力」的漏洞；
+- 一条龙里**先清体力再领日常**：活跃度满了会让「消耗X精力」卡失去「前往」入口，
+  顺序反了耗尽模式就只能走商店签页；先打完再统一扫描领取，卡片状态也最完整；
+- 受「耗尽模式最大轮数」保护，避免体力异常读数导致无限开战；
+- 每轮结束照旧用体力下降做硬校验，读不到体力直接停止而不是硬打。
 日常关闭面板回到主世界后，默认继续调用「领取福利」任务，把 F4 帮会助力（奖励页+任务页）与邮件接入一条龙；
 DailyActivityTask 的「日常后领取福利」开关可单独关闭这一段。
 
@@ -67,6 +78,8 @@ CARD_REGION = (0.175, 0.395, 0.900, 0.875)
 FOOTER_REGION_Y = (0.782, 0.862)
 CARD_HALF_WINDOW = 0.078
 DAILY_TAB_POINT = (0.135, 0.380)
+# F3 面板左侧第三个签页「勤劳是福」（铃铛，实测 1920x1080 中心约 (259, 517)）
+SHOP_TAB_POINT = (0.135, 0.478)
 CLOSE_POINT = (0.873, 0.143)
 DRAG_FROM = (0.80, 0.62)
 DRAG_TO = (0.30, 0.62)
@@ -132,6 +145,8 @@ class DailyActivityTask(BaseTask):
         self.description = "扫描「日常活跃」每日目标、消耗精力作战补活跃度，完成后继续领取帮会助力战令与邮件"
         self.default_config.update({
             '消耗精力作战': True,
+            '体力耗尽模式': False,
+            '耗尽模式最大轮数': 20,
             '体力材料': SHOP_TASK_TITLES[0],
             '最多战斗次数': 6,
             '作战轮数': 1,
@@ -140,14 +155,17 @@ class DailyActivityTask(BaseTask):
         })
         self.config_description.update({
             '消耗精力作战': '日常目标里有「消耗精力」时，前往勤劳是福打一场并把挑战次数拉到上限，顺带完成对战任务',
+            '体力耗尽模式': '不看日常目标进度，体力够打一次就一直打，直到剩余体力不足一次作战（单次消耗，默认 20）为止',
+            '耗尽模式最大轮数': '耗尽模式的作战轮数上限，防止体力读数异常时无限开战，默认 20',
             '体力材料': '在勤劳是福里打哪个体力任务；找不到配置项时退回当前页签第一项',
             '最多战斗次数': '单场战斗的挑战次数上限，默认 6（20 精力/次刚好凑满 120）',
-            '作战轮数': '最多连打几轮；一轮通常就能把「消耗X精力」做满',
+            '作战轮数': '非耗尽模式下的最多连打轮数；一轮通常就能把「消耗X精力」做满',
             '作战等待秒数': '点击「开始对决」后等待结算的最长秒数，6 次挑战实机约 6 分钟',
             '日常后领取福利': '日常结束后继续领取 F4 帮会助力（奖励页+任务页）与邮件附件',
         })
         self.config_type.update({
             '体力材料': {'type': 'drop_down', 'options': list(SHOP_TASK_TITLES)},
+            '耗尽模式最大轮数': {'min': 1, 'max': 60},
             '最多战斗次数': {'min': 1, 'max': 10},
             '作战轮数': {'min': 1, 'max': 3},
             '作战等待秒数': {'min': 120, 'max': 1200},
@@ -160,12 +178,12 @@ class DailyActivityTask(BaseTask):
         self.hwnd.bring_to_front()
         self._ensure_in_main_world()
         self._open_daily_panel()
+        # 先按体力打完（耗尽模式能打几次打几次），再统一扫描领取；
+        # 顺序反了会在活跃度已满时丢掉「消耗X精力」卡的「前往」入口，耗尽模式就空转
+        if self._run_stamina_battles():
+            self.log_info("体力作战结束，开始扫描每日目标并领取奖励")
         self._scan_and_claim()
         self._claim_milestones()
-        if self._run_stamina_battles():
-            self.log_info("作战完成后重新扫描每日目标，领取新完成的奖励")
-            self._scan_and_claim()
-            self._claim_milestones()
         self._close_panel()
         self._claim_welfare_after_daily()
 
@@ -580,6 +598,8 @@ class DailyActivityTask(BaseTask):
         if not self.config.get('消耗精力作战', True):
             self.log_info('已关闭「消耗精力作战」，跳过精力任务')
             return False
+        if self.config.get('体力耗尽模式', False):
+            return self._run_stamina_until_exhausted()
         rounds = max(1, int(self.config.get('作战轮数', 1) or 1))
         ran = False
         for index in range(1, rounds + 1):
@@ -598,6 +618,105 @@ class DailyActivityTask(BaseTask):
             self._battle_round(card, current, target)
             ran = True
         return ran
+
+    # ---------- 体力耗尽模式：体力够打一次就一直打 ----------
+
+    def _exhaust_round_limit(self):
+        try:
+            return max(1, int(self.config.get('耗尽模式最大轮数', 20) or 20))
+        except (TypeError, ValueError):
+            return 20
+
+    def _run_stamina_until_exhausted(self):
+        """对标 ok-ww 树脂耗尽：不看日常进度，体力够打一次就一直打。
+
+        停手口径 = 剩余体力不足一次作战（单次消耗，默认 20），能打几次打几次；
+        单场仍受「最多战斗次数」约束，体力读不到就停手（不允许盲打）。
+        """
+        limit = self._exhaust_round_limit()
+        ran = False
+        for index in range(1, limit + 1):
+            card = self._find_stamina_card()
+            if card is not None and card['button'] != BUTTON_GO and not self._card_progress(card)[0]:
+                self.log_warning(f"「{card['title']}」不是「前往」状态（{card['button']}），本轮跳过该卡")
+            stamina = self._read_stamina(STAMINA_PANEL_REGION)
+            if stamina is None:
+                if ran:
+                    self.log_warning('读不到面板体力数字，耗尽模式提前结束（已完成的场次不受影响）')
+                    return ran
+                self.log_warning('读不到面板体力数字，耗尽模式跳过作战')
+                return ran
+            current_stamina, cap = stamina
+            self.log_info(f"第 {index} 轮耗尽模式：体力 {current_stamina}/{cap}")
+            if not self._open_exhaust_shop(card):
+                if ran:
+                    self.log_warning('无法进入「勤劳是福」，耗尽模式提前结束')
+                    return ran
+                self._raise_with_evidence('耗尽模式下既没有「消耗精力」卡可用，也进不去「勤劳是福」精力商店')
+            row = self._open_shop_row()
+            unit_cost = self._ensure_battle_prepare(row)
+            if not unit_cost:
+                self.log_warning('读不到单次精力消耗，耗尽模式提前结束（不按猜测量作战）')
+                self._return_to_daily_panel()
+                return ran
+            if current_stamina < unit_cost:
+                self.log_info(f"剩余体力 {current_stamina} 不足一次作战（单次 {unit_cost}），耗尽模式结束")
+                self._return_to_daily_panel()
+                return ran
+            # 预算向下取整到单次消耗的整数倍：能打几次打几次，
+            # ceil 取整会多算一场导致体力扣成负数区间（体力 30/单次 20 → 只应打 1 场）
+            budget = (current_stamina // unit_cost) * unit_cost
+            cost = self._maximize_battle_count(unit_cost, 0, budget)
+            if not cost:
+                self.log_warning('本轮读不到挑战消耗，耗尽模式提前结束')
+                self._return_to_daily_panel()
+                return ran
+            stamina_before = self._read_stamina(STAMINA_BATTLE_REGION)
+            self.log_info(f"本轮计划消耗 {cost} 精力（体力 {current_stamina}，可打 {budget // unit_cost} 次），"
+                          f"作战前体力 {stamina_before}")
+            self._click_challenge()
+            self._start_duel()
+            self._confirm_level_warning()
+            state = self._wait_battle_finished(self._battle_timeout())
+            self.log_info(f"作战结束，当前界面: {state}")
+            self.screenshot('daily_battle_finished')
+            self._return_to_daily_panel()
+            self._verify_exhaust_round(cost, stamina_before)
+            ran = True
+        self.log_warning(f"耗尽模式已打满 {limit} 轮上限，停止继续作战（请检查体力是否被异常补充）")
+        return ran
+
+    def _open_exhaust_shop(self, card):
+        """优先点日常卡片「前往」；卡片已完成时改从左侧「勤劳是福」签页进入。"""
+        if card is not None and card['button'] == BUTTON_GO and card.get('button_box') is not None:
+            self.click(card['button_box'], after_sleep=1.5)
+            if self._wait_until(self._is_stamina_shop_open, 6):
+                return True
+            self.log_warning('点「消耗精力」的「前往」后没进「勤劳是福」，改走左侧签页')
+        if not self._is_daily_panel_open():
+            if self._is_stamina_shop_open():
+                return True
+            self.log_info('不在 F3 面板，重新打开')
+            self._open_daily_panel()
+        self.log_info('从左侧「勤劳是福」签页进入精力商店')
+        for _ in range(2):
+            self.click(*SHOP_TAB_POINT, after_sleep=1.2)
+            if self._wait_until(self._is_stamina_shop_open, 4):
+                return True
+        return False
+
+    def _verify_exhaust_round(self, cost, stamina_before):
+        """耗尽模式只校验体力下降；日常卡片已完成时进度本来就不动，不能拿它判失败。"""
+        after = self._read_stamina(STAMINA_PANEL_REGION)
+        if stamina_before and after:
+            spent = stamina_before[0] - after[0]
+            self.log_info(f"体力 {stamina_before[0]} → {after[0]}，本轮减少 {spent}（挑战提示消耗 {cost}）")
+            if spent <= 0:
+                self._raise_with_evidence(f'作战后体力没有减少（{stamina_before[0]} → {after[0]}），判定作战未生效')
+            if cost and spent > cost:
+                self._raise_with_evidence(f'体力减少 {spent} 超过挑战提示的 {cost}，请人工确认作战界面是否改版')
+            return
+        self.log_warning('读不到顶部体力数字，跳过本轮体力校验')
 
     def _battle_round(self, card, current, target):
         self.click(card['button_box'], after_sleep=1.5)

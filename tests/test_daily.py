@@ -19,7 +19,8 @@ from ok.test.TaskTestCase import TaskTestCase
 from tasks.daily import (BATTLE_RESULT_PATTERN, BLANK_CLOSE_PATTERN, BUTTON_LABELS, CONFIRM_PATTERN,
                           DIFFICULTY_FIRST_NODE_POINT, DUEL_BUTTON_REGION, DUEL_PATTERN, EXIT_PATTERN,
                           FIRST_CLEAR_LOCK_PATTERN, LEVEL_CONFIRM_REGION, LEVEL_WARNING_PATTERN,
-                          MILESTONE_CHEST_Y, STAMINA_BATTLE_REGION, STAMINA_CARD_PATTERN, DailyActivityTask)
+                          MILESTONE_CHEST_Y, SHOP_TAB_POINT, STAMINA_BATTLE_REGION, STAMINA_CARD_PATTERN,
+                          DailyActivityTask)
 from tasks.welfare import WelfareTask
 
 PAGE1 = 'in_game_daily_activity_1.png'
@@ -408,6 +409,175 @@ class TestDailyActivity(TaskTestCase):
         finally:
             self.task.config['消耗精力作战'] = True
 
+    # ---------- 体力耗尽模式：体力够打一次就一直打（不足一次即停） ----------
+
+    def _set_exhaust_config(self, **overrides):
+        saved = {key: self.task.config.get(key) for key in
+                 ('体力耗尽模式', '耗尽模式最大轮数')}
+        self.task.config['体力耗尽模式'] = True
+        self.task.config['耗尽模式最大轮数'] = 20
+        self.task.config.update(overrides)
+
+        def restore():
+            self.task.config.update(saved)
+        self.addCleanup(restore)
+
+    def test_exhaust_dispatches_only_when_enabled(self):
+        empty_card = {'title': '消耗120精力', 'progress': '0/120', 'button': None, 'button_box': None}
+        with mock.patch.object(self.task, '_find_stamina_card', return_value=empty_card), \
+                mock.patch.object(self.task, '_run_stamina_until_exhausted', return_value=True) as exhaust:
+            self.assertFalse(self.task._run_stamina_battles(), '默认关闭耗尽模式时走原逻辑')
+        exhaust.assert_not_called()
+
+        self._set_exhaust_config()
+        with mock.patch.object(self.task, '_run_stamina_until_exhausted', return_value=True) as exhaust:
+            self.assertTrue(self.task._run_stamina_battles())
+        exhaust.assert_called_once_with()
+
+    def test_exhaust_stops_when_stamina_below_unit_cost(self):
+        """停手口径：剩余体力不足一次作战（20）就结束，不再有固定保留下限。"""
+        self._set_exhaust_config()
+        card = {'title': '消耗120精力', 'progress': '0/120', 'button': None, 'button_box': None}
+        with mock.patch.object(self.task, '_find_stamina_card', return_value=card), \
+                mock.patch.object(self.task, '_read_stamina', return_value=(19, 240)), \
+                mock.patch.object(self.task, '_open_exhaust_shop', return_value=True), \
+                mock.patch.object(self.task, '_open_shop_row', return_value={'title': '勤劳致富的仙令', 'cost': 20}), \
+                mock.patch.object(self.task, '_ensure_battle_prepare', return_value=20), \
+                mock.patch.object(self.task, '_return_to_daily_panel') as back, \
+                mock.patch.object(self.task, '_maximize_battle_count',
+                                  side_effect=AssertionError('体力不足一次作战时不应规划作战')):
+            self.assertFalse(self.task._run_stamina_until_exhausted(), '体力 19 < 单次 20 应直接收尾')
+        back.assert_called_once()
+
+    def test_exhaust_keeps_going_at_exactly_one_battle(self):
+        """体力刚好 20（够打一次）时必须继续打，不能因为「留一点」提前收手。"""
+        self._set_exhaust_config()
+        card = {'title': '消耗120精力', 'progress': '0/120', 'button': None, 'button_box': None}
+        planned = []
+
+        def fake_maximize(unit_cost, current, target):
+            planned.append((unit_cost, target))
+            return target
+
+        with mock.patch.object(self.task, '_find_stamina_card', return_value=card), \
+                mock.patch.object(self.task, '_read_stamina',
+                                  side_effect=[(20, 240), (20, 240), (0, 240)]), \
+                mock.patch.object(self.task, '_open_exhaust_shop', return_value=True), \
+                mock.patch.object(self.task, '_open_shop_row', return_value={'title': '勤劳致富的仙令', 'cost': 20}), \
+                mock.patch.object(self.task, '_ensure_battle_prepare', return_value=20), \
+                mock.patch.object(self.task, '_maximize_battle_count', side_effect=fake_maximize), \
+                mock.patch.object(self.task, '_click_challenge'), \
+                mock.patch.object(self.task, '_start_duel'), \
+                mock.patch.object(self.task, '_confirm_level_warning'), \
+                mock.patch.object(self.task, '_wait_battle_finished', return_value='result'), \
+                mock.patch.object(self.task, 'screenshot'), \
+                mock.patch.object(self.task, '_return_to_daily_panel'), \
+                mock.patch.object(self.task, '_verify_exhaust_round') as verify:
+            self.assertTrue(self.task._run_stamina_until_exhausted())
+        self.assertEqual(planned, [(20, 20)], '体力 20 正好够一次，预算应为 20')
+        self.assertEqual(verify.call_count, 1)
+
+    def test_exhaust_skips_when_stamina_unreadable(self):
+        self._set_exhaust_config()
+        with mock.patch.object(self.task, '_find_stamina_card', return_value=None), \
+                mock.patch.object(self.task, '_read_stamina', return_value=None), \
+                mock.patch.object(self.task, '_open_exhaust_shop', side_effect=AssertionError('不应进商店')):
+            self.assertFalse(self.task._run_stamina_until_exhausted(), '读不到体力必须停手，不能盲打')
+
+    def test_exhaust_budget_is_whole_battles(self):
+        """体力 240、单次 20 → 预算 240（12 次），单场再受「最多战斗次数」限制。"""
+        self._set_exhaust_config()
+        card = {'title': '消耗120精力', 'progress': '0/120', 'button': '前往',
+                'button_box': Box(1100, 855, 100, 30)}
+        planned = []
+
+        def fake_maximize(unit_cost, current, target):
+            planned.append((unit_cost, current, target))
+            return target
+
+        with mock.patch.object(self.task, '_find_stamina_card', return_value=card), \
+                mock.patch.object(self.task, '_read_stamina',
+                                  side_effect=[(240, 240), (240, 240), (0, 240)]), \
+                mock.patch.object(self.task, '_open_exhaust_shop', return_value=True), \
+                mock.patch.object(self.task, '_open_shop_row', return_value={'title': '勤劳致富的仙令', 'cost': 20}), \
+                mock.patch.object(self.task, '_ensure_battle_prepare', return_value=20), \
+                mock.patch.object(self.task, '_read_battle_header', return_value='勤劳致富的仙令'), \
+                mock.patch.object(self.task, '_maximize_battle_count', side_effect=fake_maximize), \
+                mock.patch.object(self.task, '_click_challenge'), \
+                mock.patch.object(self.task, '_start_duel'), \
+                mock.patch.object(self.task, '_confirm_level_warning'), \
+                mock.patch.object(self.task, '_wait_battle_finished', return_value='result'), \
+                mock.patch.object(self.task, 'screenshot'), \
+                mock.patch.object(self.task, '_return_to_daily_panel'), \
+                mock.patch.object(self.task, '_verify_exhaust_round') as verify:
+            self.assertTrue(self.task._run_stamina_until_exhausted())
+        self.assertEqual(planned[0], (20, 0, 240), '预算为 240 // 20 * 20 = 240，不留固定下限')
+        self.assertEqual(verify.call_count, 1)
+
+    def test_exhaust_budget_rounds_down_to_battle_count(self):
+        """体力 230、单次 20 → 只够 11 次（220），不能按 ceil 算成 12 次扣 240。"""
+        self._set_exhaust_config()
+        card = {'title': '消耗120精力', 'progress': '0/120', 'button': None, 'button_box': None}
+        planned = []
+
+        def fake_maximize(unit_cost, current, target):
+            planned.append((unit_cost, target))
+            return target
+
+        with mock.patch.object(self.task, '_find_stamina_card', return_value=card), \
+                mock.patch.object(self.task, '_read_stamina',
+                                  side_effect=[(230, 240), (230, 240), (10, 240)]), \
+                mock.patch.object(self.task, '_open_exhaust_shop', return_value=True), \
+                mock.patch.object(self.task, '_open_shop_row', return_value={'title': '勤劳致富的仙令', 'cost': 20}), \
+                mock.patch.object(self.task, '_ensure_battle_prepare', return_value=20), \
+                mock.patch.object(self.task, '_maximize_battle_count', side_effect=fake_maximize), \
+                mock.patch.object(self.task, '_click_challenge'), \
+                mock.patch.object(self.task, '_start_duel'), \
+                mock.patch.object(self.task, '_confirm_level_warning'), \
+                mock.patch.object(self.task, '_wait_battle_finished', return_value='result'), \
+                mock.patch.object(self.task, 'screenshot'), \
+                mock.patch.object(self.task, '_return_to_daily_panel'), \
+                mock.patch.object(self.task, '_verify_exhaust_round'):
+            self.task._run_stamina_until_exhausted()
+        self.assertEqual(planned[0][1], 220, '230 只够 11 次（220），剩余 10 不足一次应停手')
+        self.assertTrue(all((t // 20) * 20 == t for _, t in planned), '预算必须是单次消耗的整数倍')
+
+    def test_exhaust_round_capped_by_max_battles(self):
+        """单场「最多战斗次数」仍是硬上限，预算大于该上限时不能一轮全清。"""
+        self._set_exhaust_config()
+        self.task.config['最多战斗次数'] = 6
+        self.addCleanup(self.task.config.__setitem__, '最多战斗次数', 6)
+        with mock.patch.object(self.task, 'find_one', return_value=Box(1812, 895, 66, 66)), \
+                mock.patch.object(self.task, '_read_battle_cost', side_effect=[20, 40, 60, 80, 100, 120, 120]), \
+                mock.patch.object(self.task, 'click'):
+            self.assertEqual(self.task._maximize_battle_count(20, 0, 230), 120, '预算 230 仍受 6 次上限约束')
+
+    def test_exhaust_opens_shop_tab_when_card_already_done(self):
+        """日常卡片已完成（活跃度满）时，耗尽模式必须改从左侧「勤劳是福」签页进入。"""
+        done_card = {'title': '消耗120精力', 'progress': '120/120', 'button': None, 'button_box': None}
+        with mock.patch.object(self.task, '_is_daily_panel_open', return_value=True), \
+                mock.patch.object(self.task, '_is_stamina_shop_open', side_effect=[False, True]), \
+                mock.patch.object(self.task, 'click') as click:
+            self.assertTrue(self.task._open_exhaust_shop(done_card))
+        click.assert_called_once_with(*SHOP_TAB_POINT, after_sleep=1.2)
+
+    def test_exhaust_prefers_card_go_button(self):
+        card = {'title': '消耗120精力', 'progress': '0/120', 'button': '前往',
+                'button_box': Box(1100, 855, 100, 30)}
+        with mock.patch.object(self.task, '_wait_until', return_value=True), \
+                mock.patch.object(self.task, 'click') as click:
+            self.assertTrue(self.task._open_exhaust_shop(card))
+        self.assertEqual(click.call_args.args[0], card['button_box'], '有「前往」时应直接点卡片按钮')
+
+    def test_exhaust_verify_ignores_card_progress(self):
+        """卡片已完成时进度不会前进，耗尽模式只以体力下降为准。"""
+        with mock.patch.object(self.task, '_read_stamina', return_value=(220, 240)), \
+                mock.patch.object(self.task, '_find_stamina_card') as find, \
+                mock.patch.object(self.task, '_raise_with_evidence') as fail:
+            self.task._verify_exhaust_round(20, (240, 240))
+        find.assert_not_called()
+        fail.assert_not_called()
+
     # ---------- 领取前重新定位：扫描停在列表末尾，旧坐标会点到别的卡 ----------
 
     def test_locate_card_finds_visible_card(self):
@@ -496,10 +666,10 @@ class TestDailyActivity(TaskTestCase):
                 calls.attach_mock(welfare.run, 'welfare_run')
                 self.task.run()
             self.assertEqual(calls.mock_calls, [
-                mock.call.focus(), mock.call.ensure(), mock.call.open(), mock.call.scan(),
-                mock.call.milestones(), mock.call.battle(), mock.call.close(),
+                mock.call.focus(), mock.call.ensure(), mock.call.open(), mock.call.battle(),
+                mock.call.scan(), mock.call.milestones(), mock.call.close(),
                 mock.call.get_task(WelfareTask), mock.call.welfare_run(),
-            ], '必须先关闭日常面板并回到主世界，再启动福利领取')
+            ], '必须先清体力、再扫描领取日常，最后关闭日常面板回主世界后启动福利领取')
         finally:
             self.task.config['日常后领取福利'] = True
 

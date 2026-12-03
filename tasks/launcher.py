@@ -8,8 +8,17 @@ from ok import BaseTask, TaskDisabledException, og
 from ok.util.process import execute, is_admin
 
 GAME_EXE = "NexusAnima.exe"
-LAUNCHER_EXE = "launcher.exe"
+# 启动器有两层进程：安装根目录的 launcher.exe 只是引导壳，实测启动后 0.2s 就退
+# （官方 launcher.log：Application Started → 同秒 Log End），真正带窗口的是版本目录下
+# 的 HYP.exe（窗口标题「崩坏：因缘精灵」）。2026-12-03 实机事故：等 launcher.exe 等满
+# 120s 判超时，等的进程名根本不对，整轮任务在 2 分 5 秒里白跑。
+LAUNCHER_BOOTSTRAP_EXE = "launcher.exe"
+LAUNCHER_UI_EXE = "HYP.exe"
+# 米哈游系启动器同名（星穹铁道的启动器也是 HYP.exe），靠窗口标题消歧
+LAUNCHER_UI_TITLE = "崩坏：因缘精灵"
 DEFAULT_LAUNCHER_PATH = r"H:\Program Files\Game\Nexus Anima\launcher.exe"
+# 等界面进程超时：引导壳瞬间就退，真正慢的是启动器冷启动（拉起+登录+进主世界）
+LAUNCHER_UI_TIMEOUT = 180
 
 LOGIN_PAGE_PATTERN = re.compile(r"开始游戏|点击开始")
 RESTART_REQUIRED_PATTERN = re.compile(r"需要重启客户端|重启客户端")
@@ -36,7 +45,11 @@ GAME_CAPTURE_CONFIG = {
 
 LAUNCHER_CAPTURE_CONFIG = {
     "windows": {
-        "exe": LAUNCHER_EXE,
+        # 截图目标必须指向真正持有窗口的 HYP.exe；按引导壳 launcher.exe 找永远没有窗口
+        "exe": LAUNCHER_UI_EXE,
+        # 同名启动器消歧：find_hwnd 对 str 标题做全等匹配，传编译后的正则走 re.search，
+        # 标题带后缀（如「崩坏：因缘精灵 - 更新中」）也不会漏
+        "title": re.compile(LAUNCHER_UI_TITLE),
         # 启动器同样走真实点击，保证与游戏内交互方式一致
         "interaction": "Pynput",
         "capture_method": ["WGC", "BitBlt_RenderFull", "BitBlt"],
@@ -105,7 +118,10 @@ class LauncherTask(BaseTask):
             self.log_info("检测到游戏进程已自行重启，直接接管")
             return
         self._start_launcher()
-        if not self._wait_process(LAUNCHER_EXE, 120, "启动器进程"):
+        # 等带窗口的界面进程 HYP.exe，不是 0.2s 就退的引导壳 launcher.exe；
+        # 按 exe 路径前缀限定在本站安装根目录，避免命中星穹铁道等同名启动器
+        if not self._wait_process(LAUNCHER_UI_EXE, LAUNCHER_UI_TIMEOUT, "启动器进程",
+                                  exe_path_prefix=self._launcher_root()):
             raise TaskDisabledException("等待启动器进程超时")
         self._ensure_capture(LAUNCHER_CAPTURE_CONFIG)
         self._click_start()
@@ -252,15 +268,22 @@ class LauncherTask(BaseTask):
         raise TaskDisabledException(f"{reason}，已保存截图与当前全量 OCR 文本，请检查是否有新弹窗、更新提示或网络异常")
 
     def _start_launcher(self):
-        if self._find_process(LAUNCHER_EXE):
-            self.log_info("启动器已在运行")
+        if self._find_process(LAUNCHER_UI_EXE, self._launcher_root()):
+            self.log_info("启动器界面进程已在运行，直接复用窗口")
             return
         launcher_path = self.config.get("Launcher Path") or DEFAULT_LAUNCHER_PATH
         if not os.path.isfile(launcher_path):
             raise TaskDisabledException(f"启动器路径不存在: {launcher_path}")
         self.log_info(f"启动启动器: {launcher_path}")
-        if not execute(launcher_path):
+        # 引导壳 launcher.exe 自己会退，界面由 HYP.exe 承载；
+        # --game=abc_cn 与开始菜单快捷方式一致（不传时靠 config.ini 也能兜住）
+        if not execute(launcher_path, "--game=abc_cn"):
             raise TaskDisabledException(f"启动器启动失败: {launcher_path}")
+
+    def _launcher_root(self):
+        """启动器安装根目录：同名启动器（星穹铁道也是 HYP.exe）按此目录区分。"""
+        launcher_path = self.config.get("Launcher Path") or DEFAULT_LAUNCHER_PATH
+        return os.path.normcase(os.path.abspath(os.path.dirname(launcher_path)))
 
     def _click_start(self, timeout=180, update_timeout=UPDATE_WAIT_TIMEOUT):
         self.log_info("在启动器中查找「开始游戏」按钮")
@@ -305,21 +328,40 @@ class LauncherTask(BaseTask):
                     self.log_info(f"启动器更新进行中，已等待 {int(now - update_seen_at)}s")
             self._safe_sleep(1)
 
-    def _find_process(self, exe_name):
-        for process in psutil.process_iter(["name"]):
+    def _find_process(self, exe_name, exe_path_prefix=None):
+        for process in psutil.process_iter(["name", "exe"]):
             try:
-                if (process.info["name"] or "").lower() == exe_name.lower():
-                    return process
+                if (process.info["name"] or "").lower() != exe_name.lower():
+                    continue
+                if exe_path_prefix and not self._exe_under(process, exe_path_prefix):
+                    continue
+                return process
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 continue
         return None
 
-    def _wait_process(self, exe_name, timeout, description=None):
+    @staticmethod
+    def _exe_under(process, exe_path_prefix):
+        """进程 exe 是否位于指定目录前缀下（同名启动器消歧）。"""
+        try:
+            exe = process.info.get("exe")
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            return False
+        if not exe:
+            return False
+        try:
+            norm_exe = os.path.normcase(os.path.abspath(exe))
+            norm_prefix = os.path.normcase(os.path.abspath(exe_path_prefix)).rstrip("\\") + "\\"
+        except OSError:
+            return False
+        return norm_exe.startswith(norm_prefix)
+
+    def _wait_process(self, exe_name, timeout, description=None, exe_path_prefix=None):
         description = description or exe_name
         start = time.time()
         next_log = start + HEARTBEAT_INTERVAL
         while time.time() - start < timeout:
-            if self._find_process(exe_name):
+            if self._find_process(exe_name, exe_path_prefix):
                 return True
             now = time.time()
             if now >= next_log:
