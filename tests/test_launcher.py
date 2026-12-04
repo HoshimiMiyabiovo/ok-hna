@@ -108,6 +108,17 @@ class TestLauncherLoginPage(TaskTestCase):
         blocking_sleep.assert_not_called()
         self.assertLess(elapsed, 2.0)
 
+    def test_task_sleep_bypasses_executor_sleep(self):
+        # 2026-12-04 实机三连回归（10:09 / 12:54 / 20:25）：启动器点「开始游戏」后窗口立刻
+        # 隐藏（visible:False），click(after_sleep=2) 走 TaskExecutor.sleep 会因
+        # should_capture()==False 永不倒计时而永久死等（10:09 那轮白等满 2400s 记失败 #648）。
+        # LauncherTask.sleep 必须统一绕开它走 _safe_sleep。
+        with mock.patch.object(LauncherTask, '_safe_sleep') as safe_sleep, \
+                mock.patch.object(self.task.executor, 'sleep') as executor_sleep:
+            self.task.sleep(2)
+        safe_sleep.assert_called_once_with(2)
+        executor_sleep.assert_not_called()
+
     def test_restart_goes_through_launcher_not_direct_exe(self):
         process = mock.Mock(pid=4321)
         with mock.patch.object(LauncherTask, '_find_process', return_value=process), \

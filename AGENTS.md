@@ -67,6 +67,11 @@
   `should_capture()` 为 False，`TaskExecutor.sleep` 会一直等前台窗口而不计时（2026-12-02 实机 WM_CLOSE 后
   `sleep(2)` 永久阻塞 721s，被外部日志停滞熔断误杀）。`launcher.py` 统一用 `_safe_sleep`（check_enabled + time.sleep），
   等待期间每 30s 打心跳日志；启动器更新阶段最长等 900s，更新完成后才点「开始游戏」。
+- **点击/按键的 `after_sleep` 同样会踩这个坑**（2026-12-04 实机三连 10:09 / 12:54 / 20:25）：启动器点
+  「开始游戏」后窗口立刻隐藏（`visible:False`）切到游戏启动，紧接着 `click(..., after_sleep=2)` 里的
+  `self.sleep(2)` 因 `should_capture()` 为 False 永不倒计时，任务永久卡在点击后的睡眠里（10:09 那轮白等满
+  2400s，GameAuto 记失败 #648；游戏其实早已起来，停在标题页「开始游戏」等点击）。`LauncherTask` 现已
+  覆盖 `sleep()` 统一走 `_safe_sleep`，任务内所有 `click` / `send_key` 的 `after_sleep` 一并安全。
 - F3 面板：优先按 `F3` 快捷键（0.75.2 实机稳定）；图标模板 `main_world_f3_menu` 仅兜底，
   模板框含左侧留白，图标中心约在框宽 72% 处（2026-11-27 实机箱 x=1460 时点中心 1489 会落空）。
   面板 header OCR 命中 `日常活跃` / `打卡项目`；左侧签页：打卡项目（绿日历）/ 日常活跃（绿花朵，

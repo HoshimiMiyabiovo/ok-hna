@@ -236,6 +236,20 @@ class LauncherTask(BaseTask):
                 return
             time.sleep(min(0.5, remaining))
 
+    def sleep(self, timeout):
+        """覆盖 BaseTask.sleep：所有 click/send_key 的 after_sleep 都走这里。
+
+        2026-12-04 实机三连（10:09 / 12:54 / 20:25）：启动器 OCR 命中「开始游戏」并点击后，
+        启动器窗口立刻隐藏（visible:False）切到游戏启动，紧接着 `click(..., after_sleep=2)`
+        里的 `TaskExecutor.sleep(2)` 因为 `interaction.should_capture()` 为 False 永不倒计时
+        （ok/task/TaskExecutor.py:460 走 else 分支只 wait 0.1s），任务永久卡在点击后的睡眠里：
+        10:09 那轮卡满 GameAuto 的 2400s 判超时（失败记录 #648），12:54 与 20:25 同样卡死，
+        而游戏其实早就起来了，停在标题页「开始游戏」等点击。
+        改走 `_safe_sleep`：照样计时、仍可被外部停止。
+        """
+        self._safe_sleep(timeout)
+        return True
+
     def _wait_pid_gone(self, pid, timeout):
         start = time.time()
         next_log = start + HEARTBEAT_INTERVAL
