@@ -37,6 +37,7 @@ FIRST_CLEAR_LOCK = 'in_game_stamina_first_clear_lock.png'
 LINEUP = 'in_game_battle_lineup.png'
 LEVEL_WARNING = 'in_game_battle_level_warning.png'
 RESULT = 'in_game_battle_result.png'
+RESULT_INTRO = 'in_game_battle_result_intro.png'
 MILESTONE = 'in_game_daily_milestone.png'
 
 PAGE1_TITLES = {
@@ -295,6 +296,26 @@ class TestDailyActivity(TaskTestCase):
             with self.assertRaises(TaskDisabledException):
                 self.task._ensure_battle_prepare(row)
 
+    def test_return_to_daily_panel_escapes_first_clear_locked_page(self):
+        # 2026-12-06 实机事故（game_auto 失败 #674）：难度 I 打完点「退出」，游戏弹回自动选中的
+        # 未首通难度 II 准备页——灰条仍在、没有「挑战次数」，回程循环所有判据落空，盲等 30 轮
+        # 报「没能回到日常活跃面板」。现在必须认出灰条按 ESC 退出；ESC 生效后切到主世界帧，
+        # 验证循环走「重开 F3 面板」收尾。不 mock next_frame 与判定函数，判据链走真实 OCR。
+        self._set(FIRST_CLEAR_LOCK)
+        main_path = str(ROOT / 'ok_templates' / MAIN_WORLD)
+
+        def esc_swaps_frame_to_main_world(*args, **kwargs):
+            # 模拟 ESC 生效：测试抓帧切到主世界截图，下一轮 next_frame 自然看到主世界
+            from ok.test import ok as test_ok
+            test_ok.device_manager.capture_method.set_images([main_path])
+
+        with mock.patch.object(self.task, 'send_key', side_effect=esc_swaps_frame_to_main_world) as send_key, \
+                mock.patch.object(self.task, '_open_daily_panel') as open_panel:
+            self.task._return_to_daily_panel()
+        self.assertEqual(send_key.call_count, 1, '未首通锁定页按一次 ESC 就应回到主世界')
+        self.assertEqual(send_key.call_args.args, ('esc',), '退出动作必须是 ESC')
+        open_panel.assert_called_once_with()
+
     def test_daily_stamina_card_button_box(self):
         self._set(PAGE3)
         cards = {card['title']: card for card in self.task._parse_cards()}
@@ -352,6 +373,50 @@ class TestDailyActivity(TaskTestCase):
         self.assertFalse(self.task._is_duel_lineup())
         self.assertFalse(self.task._is_in_main_world())
 
+    def test_battle_result_intro_screen_has_no_exit_button(self):
+        # 2026-12-08 实机 #679：结算 UI 开场过渡态——标题「挑战完成」先渲染、「退出」按钮未出，
+        # 相隔 0.55s 的两张取证帧都停在过渡态。过渡帧必须识别为结算页、但 OCR 不到「退出」。
+        self._set(RESULT_INTRO)
+        self.assertTrue(self.task._is_battle_result(), '过渡态应识别为结算界面（标题已渲染）')
+        self.assertFalse(self.task.ocr(match=EXIT_PATTERN), '过渡态不应 OCR 到「退出」按钮')
+
+    def test_exit_battle_result_waits_for_button_after_intro(self):
+        # 过渡态先于按钮渲染：等待循环中帧切到完整结算页后应找到「退出」并点击，
+        # 点击退出后回程循环看到日常面板正常收尾。不 mock 判定函数，判据链走真实 OCR。
+        self._set(RESULT_INTRO)
+        result_path = str(ROOT / 'ok_templates' / RESULT)
+        daily_path = str(ROOT / 'ok_templates' / PAGE1)
+
+        def first_sleep_swaps_to_result(*args, **kwargs):
+            # 模拟结算动画播完：等待循环第一次 sleep 后帧换成完整结算页
+            from ok.test import ok as test_ok
+            test_ok.device_manager.capture_method.set_images([result_path])
+
+        def click_leaves_to_daily(*args, **kwargs):
+            # 模拟点「退出」生效：点完离开结算页回到日常面板
+            from ok.test import ok as test_ok
+            test_ok.device_manager.capture_method.set_images([daily_path])
+
+        with mock.patch('tasks.daily.RESULT_BUTTON_WAIT', 2), \
+                mock.patch.object(self.task, 'sleep', side_effect=first_sleep_swaps_to_result), \
+                mock.patch.object(self.task, 'screenshot') as shot, \
+                mock.patch.object(self.task, 'click', side_effect=click_leaves_to_daily) as click:
+            self.task._return_to_daily_panel()
+        self.assertEqual(click.call_count, 1, '结算页过渡态只应点一次「退出」')
+        self.assertEqual(click.call_args.args[0].name.strip(), '退出', '点击点必须是 OCR 认出的「退出」按钮')
+        shot.assert_called_once_with('daily_battle_result')
+
+    def test_exit_battle_result_times_out_with_evidence(self):
+        # 超时仍找不到「退出」必须走取证报错（截图 + 全量 OCR），不允许只留一句超时
+        from ok import TaskDisabledException
+        self._set(RESULT_INTRO)
+        with mock.patch('tasks.daily.RESULT_BUTTON_WAIT', 1), \
+                mock.patch.object(self.task, 'sleep'), \
+                mock.patch.object(self.task, 'screenshot') as shot:
+            with self.assertRaises(TaskDisabledException):
+                self.task._exit_battle_result()
+        shot.assert_called_once_with('daily_activity_failed')
+
     def test_daily_milestone_badges(self):
         self._set(MILESTONE)
         self.assertEqual(self.task._read_activity_total(), 500)
@@ -374,7 +439,7 @@ class TestDailyActivity(TaskTestCase):
         shot.assert_called_once()
 
     def test_new_templates_hide_account_uid(self):
-        for name in (PAGE3, SHOP_MATERIAL, SHOP_MIND, BATTLE, FIRST_CLEAR_LOCK, LINEUP, LEVEL_WARNING, RESULT, MILESTONE):
+        for name in (PAGE3, SHOP_MATERIAL, SHOP_MIND, BATTLE, FIRST_CLEAR_LOCK, LINEUP, LEVEL_WARNING, RESULT, RESULT_INTRO, MILESTONE):
             self._set(name)
             texts = [box.name for box in self.task.ocr(box=self.task.box_of_screen(0, 0.93, 1, 1.0))]
             self.assertFalse([text for text in texts if 'UID' in text.upper()], f'{name} 底栏仍能读出 UID: {texts}')
@@ -387,6 +452,22 @@ class TestDailyActivity(TaskTestCase):
                 mock.patch.object(self.task, 'click') as click:
             self.assertEqual(self.task._maximize_battle_count(20, 0, 120), 120)
             self.assertEqual(click.call_count, 5, '20→120 只需点 5 次「+」')
+
+    def test_claim_welfare_after_daily_keeps_items_when_welfare_fails(self):
+        # 2026-12-08 #680：战令 F4 打不开时 welfare.run() raise，已产生的子项结果
+        # （战令 failed + 邮件领取）也必须 extend 到日常任务的 info（runner 只透传它）
+        from ok import TaskDisabledException
+        self.task.info['DailyItems'] = []
+        welfare = mock.Mock()
+        welfare.info = {'DailyItems': [{'key': '帮会助力/战令', 'name': '帮会助力/战令', 'status': 'failed'},
+                                       {'key': '邮件附件', 'name': '邮件附件', 'status': 'already'}]}
+        welfare.run.side_effect = TaskDisabledException('按 F4 后未识别到「帮会助力」面板')
+        with mock.patch.object(self.task, 'get_task_by_class', return_value=welfare):
+            with self.assertRaises(TaskDisabledException):
+                self.task._claim_welfare_after_daily()
+        keys = [item.get('key') for item in self.task.info['DailyItems']]
+        self.assertIn('帮会助力/战令', keys, 'welfare 失败时战令子项不应丢')
+        self.assertIn('邮件附件', keys, 'welfare 失败时邮件子项不应丢')
 
     def test_maximize_battle_count_stops_when_capped(self):
         costs = [120, 120]
@@ -641,6 +722,79 @@ class TestDailyActivity(TaskTestCase):
 
     # ---------- 一条龙收尾：日常 → 帮会助力战令 + 邮件 ----------
 
+    def test_daily_run_records_daily_items_into_info(self):
+        # 2026-12-06：日报从「一条汇总」变逐项明细——run() 必须把子项写进
+        # task.info['DailyItems']，game_auto 按 key 落 daily_progress
+        with mock.patch('tasks.daily.is_admin', return_value=True), \
+                mock.patch.object(self.task.executor.device_manager, 'hwnd_window'), \
+                mock.patch.object(self.task, '_ensure_in_main_world'), \
+                mock.patch.object(self.task, '_open_daily_panel'), \
+                mock.patch.object(self.task, '_run_stamina_battles', return_value=False) as battle, \
+                mock.patch.object(self.task, '_scan_and_claim'), \
+                mock.patch.object(self.task, '_claim_milestones'), \
+                mock.patch.object(self.task, '_close_panel'), \
+                mock.patch.object(self.task, '_claim_welfare_after_daily') as welfare:
+            self.task.run()
+        battle.assert_called_once_with()
+        welfare.assert_called_once_with()
+        items = self.task.info['DailyItems']
+        self.assertEqual(
+            items,
+            [{'key': '精力作战', 'name': '精力作战', 'status': 'skipped',
+              'message': '本轮未作战', 'current': None, 'total': None}],
+            '作战未跑时应记 skipped 子项')
+
+    def test_run_records_stamina_success_with_stamina_change(self):
+        self.task.info['DailyItems'] = []
+        self.task._stamina_summary = {'mode': 'exhaust', 'rounds': 6,
+                                      'before': 240, 'after': 120, 'note': ''}
+        self.task._record_stamina_item()
+        items = self.task.info['DailyItems']
+        self.assertEqual(len(items), 1)
+        item = items[0]
+        self.assertEqual((item['key'], item['status']), ('精力作战', 'success'))
+        self.assertEqual(item['message'], '打 6 轮，体力 240 → 120')
+        self.assertEqual(item['current'], 120)
+        # 幂等：重复调用不重复 append
+        self.task._record_stamina_item()
+        self.assertEqual(len(self.task.info['DailyItems']), 1, '兜底重入不得重复追加')
+
+    def test_raise_with_evidence_appends_stamina_fallback(self):
+        # 2026-12-06 #674：6 场全胜但收尾报错，失败轮日报也应看到当天实际打了几轮
+        from ok import TaskDisabledException
+        self.task.info['DailyItems'] = []
+        self.task._stamina_summary = {'mode': 'exhaust', 'rounds': 6,
+                                      'before': 240, 'after': 120, 'note': ''}
+        with mock.patch.object(self.task, 'screenshot'), \
+                mock.patch.object(self.task, 'ocr'), \
+                self.assertRaises(TaskDisabledException):
+            self.task._raise_with_evidence('测试异常')
+        items = self.task.info['DailyItems']
+        self.assertTrue(items, '异常兜底必须补写精力作战子项')
+        self.assertEqual(items[0]['key'], '精力作战')
+        self.assertEqual(items[0]['status'], 'success')
+        self.assertEqual(items[0]['message'], '打 6 轮，体力 240 → 120')
+
+    def test_run_merges_welfare_daily_items(self):
+        # 一条龙里 WelfareTask 的帮会助力/邮件子项要合并进 DailyActivityTask.info
+        welfare_item = {'key': '帮会助力/战令', 'name': '帮会助力/战令', 'status': 'success',
+                        'message': '奖励页+任务页一键领取完成（共 1 轮）', 'current': None, 'total': None}
+        welfare = mock.Mock()
+        welfare.info = {'DailyItems': [welfare_item]}
+        with mock.patch('tasks.daily.is_admin', return_value=True), \
+                mock.patch.object(self.task.executor.device_manager, 'hwnd_window'), \
+                mock.patch.object(self.task, '_ensure_in_main_world'), \
+                mock.patch.object(self.task, '_open_daily_panel'), \
+                mock.patch.object(self.task, '_run_stamina_battles', return_value=True), \
+                mock.patch.object(self.task, '_scan_and_claim'), \
+                mock.patch.object(self.task, '_claim_milestones'), \
+                mock.patch.object(self.task, '_close_panel'), \
+                mock.patch.object(self.task, 'get_task_by_class', return_value=welfare):
+            self.task.run()
+        keys = [item['key'] for item in self.task.info['DailyItems']]
+        self.assertIn('精力作战', keys, '作战跑过应有精力作战子项')
+        self.assertIn('帮会助力/战令', keys, 'welfare 子项必须合并进一条龙 info')
+
     def test_daily_run_chains_welfare_after_panel_closed(self):
         welfare = mock.Mock()
         calls = mock.Mock()
@@ -687,6 +841,39 @@ class TestDailyActivity(TaskTestCase):
         with mock.patch.object(self.task, 'get_task_by_class', return_value=None):
             with self.assertRaises(TaskDisabledException):
                 self.task._claim_welfare_after_daily()
+
+    def test_loading_black_screen_detected(self):
+        # 2026-12-11 #764：商店行「前往」传送进图的加载黑帧（真实水印行已清，画了假模拟水印）
+        self._set('in_game_loading_black.png')
+        self.assertTrue(self.task._is_loading_screen(), '整屏黑帧应识别为加载中（底部模拟水印不应干扰）')
+
+    def test_normal_pages_not_loading(self):
+        for name in (MAIN_WORLD, LIVE_HUD, BATTLE, PAGE1, SHOP_MATERIAL):
+            self._set(name)
+            self.assertFalse(self.task._is_loading_screen(), f'{name} 不应识别为加载中')
+
+    def test_ensure_battle_prepare_waits_through_loading(self):
+        # 12-11 #764：传送加载黑屏把 10 秒「挑战次数」等待耗光后误报；黑屏期间不倒计时
+        with mock.patch.object(self.task, 'next_frame'), \
+                mock.patch.object(self.task, 'sleep'), \
+                mock.patch.object(self.task, '_is_loading_screen',
+                                  side_effect=[True, True, False]) as loading, \
+                mock.patch.object(self.task, '_is_battle_prepare_open', return_value=True):
+            self.assertEqual(self.task._ensure_battle_prepare({'title': '测试', 'cost': 20}), 20)
+        self.assertEqual(loading.call_count, 3, '黑屏期间应继续等待而不是立即判失败')
+
+    def test_ensure_battle_prepare_raises_when_loading_stuck(self):
+        # 加载超时必须走 _raise_with_evidence 落证据，而不是当未知界面硬判
+        from ok import TaskDisabledException
+        with mock.patch('tasks.daily.LOADING_SCREEN_TIMEOUT', 0.2), \
+                mock.patch.object(self.task, 'next_frame'), \
+                mock.patch.object(self.task, 'sleep'), \
+                mock.patch.object(self.task, '_is_loading_screen', return_value=True), \
+                mock.patch.object(self.task, '_raise_with_evidence',
+                                  side_effect=TaskDisabledException('加载超时')) as raise_ev:
+            with self.assertRaises(TaskDisabledException):
+                self.task._ensure_battle_prepare({'title': '测试', 'cost': 20})
+        self.assertEqual(raise_ev.call_count, 1, '加载超时必须落证据报错')
 
 
 if __name__ == '__main__':

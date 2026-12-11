@@ -49,7 +49,7 @@ from ok.feature.Box import Box
 from ok.util.process import is_admin
 
 from tasks.launcher import GAME_EXE, MAIN_WORLD_FEATURES, MAIN_WORLD_THRESHOLD, LauncherTask
-from tasks.welfare import WelfareTask
+from tasks.welfare import WelfareTask, append_daily_item
 
 F3_FEATURE = "main_world_f3_menu"
 
@@ -98,6 +98,10 @@ LEVEL_WARNING_PATTERN = re.compile(r"是否确认继续挑战")
 CONFIRM_PATTERN = re.compile(r"^确认$")
 BATTLE_RESULT_PATTERN = re.compile(r"挑战完成|再次挑战")
 EXIT_PATTERN = re.compile(r"^退出$")
+# 结算 UI 有开场过渡态：标题「挑战完成」先渲染、「退出/再次挑战」按钮后出
+# （2026-12-08 实机 game_auto 失败 #679：5 连战末场结算相隔 0.55s 的两张取证帧都在过渡态，
+# OCR 只有 挑战完成/获得奖励/奖励数字）。认到结算页后等「退出」出现的最长秒数。
+RESULT_BUTTON_WAIT = 10
 
 # 消耗精力作战：日常活跃「消耗X精力」→ 勤劳是福 → 作战准备 → 挑战
 BUTTON_GO = "前往"
@@ -114,6 +118,9 @@ NUMBER_IN_TEXT_PATTERN = re.compile(r"(\d+)")
 SHOP_PLUS_FEATURE = "battle_count_plus"
 CHALLENGE_FEATURE = "battle_challenge"
 DUEL_FEATURE = "battle_start_duel"
+# 商店行「前往」触发传送进图，加载黑屏实测 12s+（2026-12-11 #764）；给足余量等加载结束再认界面
+LOADING_SCREEN_TIMEOUT = 90
+
 SHOP_TABS = ("基础材料", "心识领悟")
 SHOP_TASK_TITLES = ("勤劳致富的仙令", "熟能生巧的缘宝", "磨炼心志的砺砂", "炼心", "锻形", "聚意", "凝魂")
 
@@ -178,14 +185,37 @@ class DailyActivityTask(BaseTask):
         self.hwnd.bring_to_front()
         self._ensure_in_main_world()
         self._open_daily_panel()
+        # 逐项子结果（精力作战/每日目标/今日活跃/里程碑/福利），随 task.info 透传给
+        # game_auto 落 daily_progress（2026-12-06：日报只有一条汇总看不到领取明细）
+        self.info['DailyItems'] = []
+        self._stamina_summary = {'mode': '', 'rounds': 0, 'before': None, 'after': None, 'note': ''}
         # 先按体力打完（耗尽模式能打几次打几次），再统一扫描领取；
         # 顺序反了会在活跃度已满时丢掉「消耗X精力」卡的「前往」入口，耗尽模式就空转
         if self._run_stamina_battles():
             self.log_info("体力作战结束，开始扫描每日目标并领取奖励")
+        self._record_stamina_item()
         self._scan_and_claim()
         self._claim_milestones()
         self._close_panel()
         self._claim_welfare_after_daily()
+
+    def _record_stamina_item(self):
+        """把精力作战结果写成子项；幂等（异常兑底时不会重复 append）。"""
+        summary = getattr(self, '_stamina_summary', None) or {}
+        rounds = int(summary.get('rounds') or 0)
+        items = self.info.get('DailyItems') if isinstance(self.info, dict) else None
+        if isinstance(items, list) and any(
+                isinstance(item, dict) and item.get('key') == '精力作战' for item in items):
+            return
+        if rounds > 0:
+            parts = [f"打 {rounds} 轮"]
+            before, after = summary.get('before'), summary.get('after')
+            if before is not None and after is not None:
+                parts.append(f"体力 {before} → {after}")
+            append_daily_item(self, '精力作战', 'success', '，'.join(parts), current=after)
+        else:
+            append_daily_item(self, '精力作战', 'skipped',
+                              str(summary.get('note') or '本轮未作战'), current=summary.get('after'))
 
     def _claim_welfare_after_daily(self):
         if not self.config.get('日常后领取福利', True):
@@ -195,7 +225,16 @@ class DailyActivityTask(BaseTask):
         if welfare is None:
             raise TaskDisabledException('福利领取任务未注册，无法在一条龙中领取帮会助力与邮件')
         self.log_info('日常已完成，继续领取帮会助力战令与邮件')
-        welfare.run()
+        try:
+            welfare.run()
+        finally:
+            # welfare.run() 失败路径（2026-12-08 #680：战令 F4 打不开）也已产生子项结果
+            # （战令 failed + 邮件领取），runner 透传的是 DailyActivityTask.info，
+            # raise 时不走下面的 extend 日报就会丢子项，所以放 finally
+            welfare_items = welfare.info.get('DailyItems') if isinstance(welfare.info, dict) else None
+            if isinstance(welfare_items, list):
+                self.info.setdefault('DailyItems', []).extend(
+                    item for item in welfare_items if isinstance(item, dict))
 
     def _ensure_in_main_world(self):
         launcher = self.get_task_by_class(LauncherTask)
@@ -307,6 +346,15 @@ class DailyActivityTask(BaseTask):
                 state = card['button'] or "未完成"
             self.log_info(f"  - {card['title']}  {card['progress']}  +{card['reward']}活跃度  [{state}]")
         self.log_info(f"本次领取 {len(claimed)} 条，活跃度 {total_before} → {total_after}")
+        if claimed:
+            append_daily_item(self, '每日目标', 'success',
+                              f"领取 {len(claimed)} 条，活跃度 {total_before} → {total_after}")
+        else:
+            append_daily_item(self, '每日目标', 'skipped',
+                              f"共 {len(order)} 条目标，本次无可领取")
+        cap = self._read_activity_cap()
+        append_daily_item(self, '今日活跃', 'success' if total_after >= cap else 'pending',
+                          f"{total_after}/{cap}", current=total_after, total=cap)
 
     def _scan_pages(self):
         cards = []
@@ -486,6 +534,7 @@ class DailyActivityTask(BaseTask):
         milestones = self._read_milestones()
         if not milestones:
             self.log_warning('无法读取活跃度里程碑，跳过里程碑宝箱')
+            append_daily_item(self, '活跃度里程碑', 'skipped', '读不到里程碑列表')
             return
         chest_y = int(self.height * MILESTONE_CHEST_Y)
         claimed = 0
@@ -504,6 +553,12 @@ class DailyActivityTask(BaseTask):
             claimed += 1
         if claimed:
             self.log_info(f'本次领取 {claimed} 个活跃度里程碑宝箱')
+            append_daily_item(self, '活跃度里程碑', 'success',
+                              f'领取 {claimed} 个里程碑宝箱（活跃度 {total}）')
+        else:
+            self.log_info('活跃度里程碑宝箱本次无可领取')
+            append_daily_item(self, '活跃度里程碑', 'already',
+                              f'无可领取宝箱（活跃度 {total}）')
 
     def _is_reward_popup(self):
         return bool(self.ocr(match=REWARD_POPUP_PATTERN))
@@ -597,26 +652,32 @@ class DailyActivityTask(BaseTask):
     def _run_stamina_battles(self):
         if not self.config.get('消耗精力作战', True):
             self.log_info('已关闭「消耗精力作战」，跳过精力任务')
+            self._stamina_summary['note'] = '已关闭消耗精力作战'
             return False
         if self.config.get('体力耗尽模式', False):
             return self._run_stamina_until_exhausted()
+        self._stamina_summary['mode'] = 'normal'
         rounds = max(1, int(self.config.get('作战轮数', 1) or 1))
         ran = False
         for index in range(1, rounds + 1):
             card = self._find_stamina_card()
             if card is None:
                 self.log_info('日常目标里没有找到「消耗精力」任务，跳过作战')
+                self._stamina_summary['note'] = '日常目标里没有消耗精力任务'
                 return ran
             done, current, target = self._card_progress(card)
             if done:
                 self.log_info(f"「{card['title']}」已完成（{card['progress']}），无需作战")
+                self._stamina_summary['note'] = f"「{card['title']}」已完成，无需作战"
                 return ran
             if card['button'] != BUTTON_GO:
                 self.log_warning(f"「{card['title']}」不是「前往」状态（{card['button']}），跳过作战")
+                self._stamina_summary['note'] = f"「{card['title']}」不是「前往」状态"
                 return ran
             self.log_info(f"第 {index} 轮消耗精力作战：任务进度 {current}/{target}")
             self._battle_round(card, current, target)
             ran = True
+            self._stamina_summary['rounds'] = index
         return ran
 
     # ---------- 体力耗尽模式：体力够打一次就一直打 ----------
@@ -635,6 +696,7 @@ class DailyActivityTask(BaseTask):
         """
         limit = self._exhaust_round_limit()
         ran = False
+        self._stamina_summary['mode'] = 'exhaust'
         for index in range(1, limit + 1):
             card = self._find_stamina_card()
             if card is not None and card['button'] != BUTTON_GO and not self._card_progress(card)[0]:
@@ -643,24 +705,32 @@ class DailyActivityTask(BaseTask):
             if stamina is None:
                 if ran:
                     self.log_warning('读不到面板体力数字，耗尽模式提前结束（已完成的场次不受影响）')
+                    self._stamina_summary['note'] = '读不到体力数字，提前结束'
                     return ran
                 self.log_warning('读不到面板体力数字，耗尽模式跳过作战')
+                self._stamina_summary['note'] = '读不到体力数字'
                 return ran
             current_stamina, cap = stamina
             self.log_info(f"第 {index} 轮耗尽模式：体力 {current_stamina}/{cap}")
+            if self._stamina_summary.get('before') is None:
+                self._stamina_summary['before'] = current_stamina
             if not self._open_exhaust_shop(card):
                 if ran:
                     self.log_warning('无法进入「勤劳是福」，耗尽模式提前结束')
+                    self._stamina_summary['note'] = '进不去精力商店，提前结束'
                     return ran
                 self._raise_with_evidence('耗尽模式下既没有「消耗精力」卡可用，也进不去「勤劳是福」精力商店')
             row = self._open_shop_row()
             unit_cost = self._ensure_battle_prepare(row)
             if not unit_cost:
                 self.log_warning('读不到单次精力消耗，耗尽模式提前结束（不按猜测量作战）')
+                self._stamina_summary['note'] = '读不到单次精力消耗，提前结束'
                 self._return_to_daily_panel()
                 return ran
             if current_stamina < unit_cost:
                 self.log_info(f"剩余体力 {current_stamina} 不足一次作战（单次 {unit_cost}），耗尽模式结束")
+                self._stamina_summary['note'] = f'剩余体力 {current_stamina} 不足一次作战（单次 {unit_cost}）'
+                self._stamina_summary['after'] = current_stamina
                 self._return_to_daily_panel()
                 return ran
             # 预算向下取整到单次消耗的整数倍：能打几次打几次，
@@ -682,8 +752,10 @@ class DailyActivityTask(BaseTask):
             self.screenshot('daily_battle_finished')
             self._return_to_daily_panel()
             self._verify_exhaust_round(cost, stamina_before)
+            self._stamina_summary['rounds'] = index
             ran = True
         self.log_warning(f"耗尽模式已打满 {limit} 轮上限，停止继续作战（请检查体力是否被异常补充）")
+        self._stamina_summary['note'] = f'已打满 {limit} 轮上限停止（体力可能被异常补充）'
         return ran
 
     def _open_exhaust_shop(self, card):
@@ -711,6 +783,7 @@ class DailyActivityTask(BaseTask):
         if stamina_before and after:
             spent = stamina_before[0] - after[0]
             self.log_info(f"体力 {stamina_before[0]} → {after[0]}，本轮减少 {spent}（挑战提示消耗 {cost}）")
+            self._stamina_summary['after'] = after[0]
             if spent <= 0:
                 self._raise_with_evidence(f'作战后体力没有减少（{stamina_before[0]} → {after[0]}），判定作战未生效')
             if cost and spent > cost:
@@ -739,7 +812,42 @@ class DailyActivityTask(BaseTask):
         self._return_to_daily_panel()
         self._verify_battle_round(card, current, cost, stamina_before)
 
+    def _is_loading_screen(self):
+        """传送/切图加载黑帧：主体区域几乎无亮像素。
+
+        12-11 #764 实测：进图加载帧去掉底部 8% 水印行后亮像素（>60）占比 0.00%，
+        而主世界/面板/作战页/登录页等全部实机界面为 49%~99%，2% 阈值两侧余量巨大。
+        """
+        frame = self.frame
+        if frame is None or frame.size == 0 or frame.ndim < 2:
+            return False
+        main_area = frame[:int(frame.shape[0] * 0.92)]  # 底部 FPS/UID 水印行不属于画面内容
+        gray = cv2.cvtColor(main_area, cv2.COLOR_BGR2GRAY)
+        return float((gray > 60).mean()) < 0.02
+
+    def _wait_loading_end(self, timeout):
+        """等加载黑屏结束；黑屏期间不消耗后续「挑战次数」等界面识别的等待预算。"""
+        deadline = time.time() + timeout
+        waited = 0.0
+        while True:
+            self.next_frame()
+            if not self._is_loading_screen():
+                if waited:
+                    self.log_info(f"加载画面结束，共等待 {waited:.0f} 秒")
+                return True
+            if time.time() >= deadline:
+                self.log_warning(f"加载黑屏超过 {timeout} 秒仍未结束")
+                return False
+            self.sleep(0.5)
+            waited += 0.5
+
     def _ensure_battle_prepare(self, row):
+        # 商店行「前往」会传送进图，加载黑屏 10 秒内经常出不来（12-11 #764：10s 的
+        # 「挑战次数」等待在黑屏里到期，误报「未识别到挑战次数界面」）。
+        # 先等加载结束再认界面；超时仍黑屏说明卡在加载，落证据报错而不是当未知界面硬判。
+        if not self._wait_loading_end(LOADING_SCREEN_TIMEOUT):
+            self._raise_with_evidence(
+                f'从「{row["title"]}」进入作战失败：加载画面超过 {LOADING_SCREEN_TIMEOUT} 秒未结束')
         # 精力商店某一行「前往」落在哪个难度是游戏自己记的；未首通的难度没有「挑战次数」，
         # 只有灰条「首次通关后解锁连续挑战」，此时改点左侧难度节点 I 走已解锁的批量链路。
         if self._wait_until(self._is_battle_prepare_open, 10):
@@ -793,6 +901,8 @@ class DailyActivityTask(BaseTask):
             verified = True
             spent = stamina_before[0] - after[0]
             self.log_info(f"体力 {stamina_before[0]} → {after[0]}，本轮减少 {spent}（挑战提示消耗 {cost}）")
+            self._stamina_summary['before'] = self._stamina_summary.get('before') or stamina_before[0]
+            self._stamina_summary['after'] = after[0]
             if spent <= 0:
                 self._raise_with_evidence(f'作战后体力没有减少（{stamina_before[0]} → {after[0]}），判定作战未生效')
             if cost and spent > cost:
@@ -1001,6 +1111,12 @@ class DailyActivityTask(BaseTask):
             elif self._is_battle_prepare_open():
                 self.log_info('退出作战界面')
                 self.send_key('esc', after_sleep=1.2)
+            elif self._is_first_clear_locked():
+                # 打完一场点「退出」后游戏会弹回准备页、并自动选中下一档未首通难度：页面上
+                # 没有「挑战次数」字样，上面的作战页判据落空；按灰条认出来同样 ESC 退出
+                # （2026-12-06 实机事故：难度 I 打完弹回难度 II，盲等 30 轮报错，game_auto #674）
+                self.log_info('作战页停在未首通难度（无「挑战次数」），按 ESC 退出')
+                self.send_key('esc', after_sleep=1.2)
             elif self._is_in_main_world():
                 self.log_info('已回到主世界，重新打开 F3 面板')
                 self._open_daily_panel()
@@ -1027,9 +1143,13 @@ class DailyActivityTask(BaseTask):
         return True
 
     def _exit_battle_result(self):
+        # 过渡态里「挑战完成」已在但按钮还没渲染，认到结算页就立刻找「退出」会扑空
+        # （2026-12-08 #679：直接 raise 后只能靠下一轮统一重试补救），先等按钮渲染出来再点。
+        if not self._wait_until(lambda: bool(self.ocr(match=EXIT_PATTERN)), RESULT_BUTTON_WAIT):
+            self._raise_with_evidence(
+                f'战斗结算界面等待「退出」按钮超时（{RESULT_BUTTON_WAIT} 秒），'
+                '界面疑似停在结算过渡态或已切走')
         matches = self.ocr(match=EXIT_PATTERN)
-        if not matches:
-            self._raise_with_evidence('战斗结算界面没有找到「退出」按钮')
         self.log_info('战斗结算完成，点击「退出」')
         self.screenshot('daily_battle_result')
         self.click(matches[0], after_sleep=2)
@@ -1081,6 +1201,12 @@ class DailyActivityTask(BaseTask):
         return False
 
     def _raise_with_evidence(self, reason):
-        self.screenshot("daily_activity_failed")
+        self.screenshot('daily_activity_failed')
         self.ocr(log=True)
+        # 异常兑底：作战已打但没走到 run() 的正常埋点时，把精力作战部分结果补进子项，
+        # 失败轮的日报也能看到当天实际打了多少（2026-12-06 #674：6 场全胜但日报只看到失败）
+        try:
+            self._record_stamina_item()
+        except Exception:
+            pass
         raise TaskDisabledException(f"{reason}，已保存截图与当前全量 OCR 文本，请检查界面是否改版或停在未知页面")

@@ -41,11 +41,39 @@ MENU_PATTERN = re.compile(r"因缘等级|主角详情")
 MAIL_TITLE_PATTERN = re.compile(r"邮件数|删除已读")
 MAIL_CLAIM_PATTERN = re.compile(r"^全部领取$")
 
+# F4 无响应时的新手引导特征（2026-12-08 #680 实机失败帧：拜访希罗拉底/前往因缘会馆/骑乘 toast）
+GUIDE_LOCK_PATTERN = re.compile(r"拜访|因缘会馆|骑乘飞行坐骑")
+
 REWARD_POPUP_PATTERN = re.compile(r"获得奖励")
 BLANK_CLOSE_PATTERN = re.compile(r"点击任意空白处关闭")
 
 RED_BADGE_COLOR = {"r": (225, 255), "g": (40, 130), "b": (20, 120)}
 MAIL_LIST_RED_MIN = 0.0005
+
+
+def append_daily_item(task, key, status, message, current=None, total=None):
+    """往 task.info['DailyItems'] 追加一条子项结果，供 game_auto 日报逐项落库。
+
+    结构：{"key", "name", "status", "message", "current", "total"}。runner 把
+    task.info 原样透传给 game_auto（ModuleTaskResult.info），task_batch_runner
+    按 (date, game, task_key) UPSERT 到 daily_progress。本函数只操作简单 dict、
+    绝不抛异常，埋点失败不影响主流程。
+    """
+    try:
+        items = task.info.get('DailyItems')
+        if not isinstance(items, list):
+            items = []
+            task.info['DailyItems'] = items
+        items.append({
+            'key': str(key),
+            'name': str(key),
+            'status': str(status),
+            'message': str(message or ''),
+            'current': current,
+            'total': total,
+        })
+    except Exception:
+        pass
 
 BATTLE_PASS_TITLE_REGION = (0.03, 0.005, 0.22, 0.09)
 BATTLE_PASS_MENU_REGION = (0.75, 0.005, 1.0, 0.09)
@@ -81,13 +109,24 @@ class WelfareTask(BaseTask):
                 "游戏进程以管理员权限运行，本程序必须以管理员身份启动才能操作游戏窗口（右键程序 → 以管理员身份运行）")
         self.hwnd.bring_to_front()
         self._ensure_in_main_world()
+        self.info['DailyItems'] = []
+        battle_pass_error = None
         if self.config.get('领取战令奖励', True):
-            self._claim_battle_pass()
+            try:
+                self._claim_battle_pass()
+            except TaskDisabledException as exc:
+                # 战令面板打不开不应陪葬邮件领取（2026-12-08 #680：新手引导期间游戏吞 F4 快捷键，
+                # 邮件走 Esc 菜单不经过 F4）；失败仍要在最后上报，runner 的统一重试机制不能丢
+                battle_pass_error = str(exc)
+                append_daily_item(self, '帮会助力/战令', 'failed', battle_pass_error)
+                self.log_warning(f'帮会助力领取失败，继续邮件领取: {battle_pass_error}')
         if self.config.get('领取邮件附件', True):
             self._claim_mail()
         if not (self._wait_until(self._is_in_main_world, 3)):
             self._raise_with_evidence('福利领取结束后未能确认回到主世界')
         self.log_info('福利领取完成，已回到主世界')
+        if battle_pass_error:
+            raise TaskDisabledException(battle_pass_error)
 
     # ---------- 帮会助力（赛季战令） ----------
 
@@ -101,7 +140,11 @@ class WelfareTask(BaseTask):
                 break
             self.log_info(f'第 {attempt} 次按 F4 未识别到帮会助力面板，重试')
         if not opened:
-            self._raise_with_evidence('按 F4 后未识别到「帮会助力」面板')
+            self.screenshot('welfare_failed')
+            self.ocr(log=True)
+            hint = self._guide_lock_hint()
+            raise TaskDisabledException(
+                f'按 F4 后未识别到「帮会助力」面板{hint}，已保存截图与当前全量 OCR 文本')
         claimed_any = False
         for round_index in range(1, MAX_GUILD_CLAIM_ROUNDS + 1):
             # 任务页领取会给战令经验，升级后奖励页会解锁新奖励，所以两页循环领
@@ -116,8 +159,13 @@ class WelfareTask(BaseTask):
             if self._guild_claim_button() is not None:
                 self._raise_with_evidence(
                     f'连续 {MAX_GUILD_CLAIM_ROUNDS} 轮后帮会助力仍有「一键领取」，奖励可能没有领完')
+        if claimed_any:
+            append_daily_item(
+                self, '帮会助力/战令', 'success',
+                f'奖励页+任务页一键领取完成（共 {round_index} 轮）')
         if not claimed_any:
             self.log_info('帮会助力当前没有可领取奖励')
+            append_daily_item(self, '帮会助力/战令', 'already', '当前没有可领取奖励')
         self._close_battle_pass()
 
     def _claim_guild_pass_rewards(self):
@@ -196,6 +244,7 @@ class WelfareTask(BaseTask):
         boxes = self.ocr(box=self.box_of_screen(*MAIL_CLAIM_REGION), match=MAIL_CLAIM_PATTERN)
         if not boxes:
             self.log_info('邮件面板没有「全部领取」按钮，跳过邮件领取')
+            append_daily_item(self, '邮件', 'skipped', '面板没有「全部领取」按钮')
         else:
             self.click(boxes[0], after_sleep=2)
             if self._wait_until(self._is_reward_popup, 5):
@@ -205,10 +254,12 @@ class WelfareTask(BaseTask):
                 if claimable and self._mail_has_red_badge():
                     self._raise_with_evidence('点击「全部领取」并关闭弹窗后，邮件列表仍有红点')
                 self.log_info('邮件附件已领取')
+                append_daily_item(self, '邮件', 'success', '邮件附件已全部领取')
             elif claimable:
                 self._raise_with_evidence('邮件列表检测到红点，但点击「全部领取」没有出现「获得奖励」弹窗')
             else:
                 self.log_info('邮件列表没有红点，「全部领取」为禁用态，当前没有可领取附件')
+                append_daily_item(self, '邮件', 'already', '无红点，没有可领取附件')
         self._close_mail()
 
     def _close_mail(self):
@@ -301,3 +352,17 @@ class WelfareTask(BaseTask):
         self.screenshot('welfare_failed')
         self.ocr(log=True)
         raise TaskDisabledException(f'{reason}，已保存截图与当前全量 OCR 文本，请检查界面是否改版或停在未知页面')
+
+    def _guide_lock_hint(self):
+        """F4 无响应时检查画面是否处于新手引导（2026-12-08 #680 实机：引导期间游戏吞 F4）。
+
+        检测不到特征返回空串，不影响报错主流程；特征词随引导章节变化，只做提示不做硬判定。
+        """
+        try:
+            texts = ' '.join(box.name for box in self.ocr())
+        except Exception:
+            return ''
+        if GUIDE_LOCK_PATTERN.search(texts):
+            return ('，画面存在新手引导元素（拜访/因缘会馆/骑乘提示），疑似引导完成前游戏锁定了帮会入口，'
+                    '请手动完成引导或确认帮会状态后再试')
+        return ''

@@ -5,6 +5,7 @@ import time
 import psutil
 import win32gui
 from ok import BaseTask, TaskDisabledException, og
+from ok.device.interaction import PynputInteraction
 from ok.util.process import execute, is_admin
 
 GAME_EXE = "NexusAnima.exe"
@@ -19,6 +20,16 @@ LAUNCHER_UI_TITLE = "崩坏：因缘精灵"
 DEFAULT_LAUNCHER_PATH = r"H:\Program Files\Game\Nexus Anima\launcher.exe"
 # 等界面进程超时：引导壳瞬间就退，真正慢的是启动器冷启动（拉起+登录+进主世界）
 LAUNCHER_UI_TIMEOUT = 180
+# 点「开始游戏」后等游戏进程的上限（热更补丁在启动器阶段下完才起进程）
+GAME_START_TIMEOUT = 600
+# 点击生效确认窗口：20s 内既没游戏进程、启动器窗口也没隐藏 = 这一下没点进去
+CLICK_VERIFY_SEC = 20
+# 点不进去就重点，最多 3 次（每次前重新确认交互是 Pynput）
+CLICK_START_MAX_ATTEMPTS = 3
+# 等交互后端切到 Pynput 的上限：RefreshAdb 线程异步替换 interaction 实例
+INTERACTION_READY_TIMEOUT = 10
+CLICK_RETRY_INPUT_TIMEOUT = 5
+LAUNCHER_UPDATE_PATTERN = re.compile(r"更新")
 
 LOGIN_PAGE_PATTERN = re.compile(r"开始游戏|点击开始")
 RESTART_REQUIRED_PATTERN = re.compile(r"需要重启客户端|重启客户端")
@@ -122,16 +133,112 @@ class LauncherTask(BaseTask):
         # 按 exe 路径前缀限定在本站安装根目录，避免命中星穹铁道等同名启动器
         if not self._wait_process(LAUNCHER_UI_EXE, LAUNCHER_UI_TIMEOUT, "启动器进程",
                                   exe_path_prefix=self._launcher_root()):
-            raise TaskDisabledException("等待启动器进程超时")
+            # 失败必须落截图 + 全量 OCR：12-03 #633 / 12-05 #666 都只留了一句超时，
+            # 现场画面全靠人回忆（#666 的「截图=无」就是这么来的）
+            self._raise_enter_game_failed("等待启动器进程超时")
         self._ensure_capture(LAUNCHER_CAPTURE_CONFIG)
-        self._click_start()
+        # 点击必须走真实鼠标：set_interaction 只换「待用类」，真正干活的 interaction
+        # 实例由 RefreshAdb 线程异步替换，抢在切换前点会退回 PostMessage（2026-12-05 #666）
+        self._ensure_real_input()
+        self._click_start_until_game_starts()
 
         self.log_info("等待游戏进程启动（如有热更补丁会先应用）")
-        if not self._wait_process(GAME_EXE, 600, "游戏进程"):
-            raise TaskDisabledException("等待游戏进程超时，请确认启动器已登录且没有卡在更新")
+        if not self._wait_process(GAME_EXE, GAME_START_TIMEOUT, "游戏进程"):
+            self._raise_enter_game_failed(
+                "等待游戏进程超时，请确认启动器已登录且没有卡在更新")
+
+    def _ensure_real_input(self, timeout=INTERACTION_READY_TIMEOUT):
+        """等设备交互真正切到 Pynput（真实鼠标输入），切不到就强制换上。
+
+        2026-12-05 实机（失败记录 #666）：第一次 ensure_capture 因启动器窗口还没创建
+        就失败，第二次成功后 `set_interaction('Pynput')` 只把 win_interaction_class
+        换成 Pynput，干活的 interaction 实例仍由 RefreshAdb 线程的 do_start 异步替换。
+        这一轮 do_start 的 `update:use WGC capture` 只比点击早 35ms → 点击走了
+        PostMessage → HYP.exe（Qt/CEF 启动器）完全不响应 → ok-hna 空等 600s，
+        游戏从未启动（游戏 Player.log 当天没有任何新写入）。点之前必须确认交互就绪。
+        """
+        device_manager = getattr(self.executor, 'device_manager', None)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if isinstance(getattr(self.executor, 'interaction', None), PynputInteraction):
+                return True
+            if device_manager is not None:
+                # set_interaction 在配置值已经等于目标名时整段跳过（见 config.py 注释），
+                # 先把配置值改成别的名字才能强制它走重建分支
+                if device_manager.config.get('interaction') == 'Pynput':
+                    device_manager.config['interaction'] = 'PostMessage'
+                device_manager.set_interaction('Pynput')
+            self._safe_sleep(0.2)
+        device_manager = getattr(self.executor, 'device_manager', None)
+        if device_manager is not None and getattr(device_manager, 'hwnd_window', None) is not None:
+            # 兜底：照框架 do_start 的做法直接换上真实输入实例，避免整轮白等 600s
+            device_manager.win_interaction_class = PynputInteraction
+            device_manager.interaction = PynputInteraction(
+                device_manager.capture_method, device_manager.hwnd_window)
+            self.log_info("交互后端超时未切换，已直接换上 Pynput 实例")
+            return True
+        self.log_info("交互后端不是 Pynput，点击可能被窗口忽略")
+        return False
+
+    def _click_start_until_game_starts(self, verify_timeout=CLICK_VERIFY_SEC,
+                                       attempts=CLICK_START_MAX_ATTEMPTS):
+        """点「开始游戏」并确认真的生效：没反应就重点，最多 attempts 次。
+
+        12-05 那一轮点完就只等进程，一次性点击没生效就白等 600s；现在每次点完先看
+        20s：游戏进程出现、或启动器自己隐藏（在起游戏/热更）都算生效。
+        """
+        for attempt in range(1, attempts + 1):
+            self._click_start()
+            if self._wait_game_started(verify_timeout):
+                return True
+            if self._launcher_updating():
+                self.log_info("启动器正在更新游戏，保持等待（不再重复点击）")
+                return False
+            if attempt < attempts:
+                self.log_info(
+                    f"点击「开始游戏」后 {verify_timeout}s 游戏进程未启动、启动器窗口仍在，"
+                    f"重新点击（第 {attempt + 1}/{attempts} 次）")
+                self._ensure_real_input(timeout=CLICK_RETRY_INPUT_TIMEOUT)
+        try:
+            self.screenshot("launcher_click_no_effect")
+            self.ocr(log=True)
+        except Exception as exc:
+            self.log_info(f"点击无效果取证失败: {exc}")
+        self.log_info("多次点击「开始游戏」后游戏仍未启动，按进程预算继续等待")
+        return False
+
+    def _wait_game_started(self, timeout):
+        """确认点击生效：游戏进程出现，或启动器窗口自己隐藏（游戏/热更启动中）。"""
+        start = time.time()
+        while time.time() - start < timeout:
+            if self._find_process(GAME_EXE):
+                return True
+            if not self._launcher_window_visible():
+                self.log_info("启动器窗口已隐藏，点击已生效，游戏启动中")
+                return True
+            self._safe_sleep(1)
+        return False
+
+    def _launcher_window_visible(self):
+        hwnd = getattr(self.hwnd, 'hwnd', 0)
+        if not hwnd:
+            return False
+        try:
+            return bool(win32gui.IsWindow(hwnd) and win32gui.IsWindowVisible(hwnd))
+        except Exception:
+            return False
+
+    def _launcher_updating(self):
+        try:
+            return bool(self.ocr(match=LAUNCHER_UPDATE_PATTERN,
+                                 box=self.box_of_screen(0.55, 0.7, 1.0, 1.0)))
+        except Exception as exc:
+            self.log_info(f"检查启动器更新状态失败: {exc}")
+            return False
 
     def _attach_game(self):
         self._ensure_capture(GAME_CAPTURE_CONFIG)
+        self._ensure_real_input()
         # Pynput 只在前台抓帧/点击，切完截图目标立刻把游戏窗口切到前台
         self.hwnd.bring_to_front()
         self._wait_connection()
@@ -330,7 +437,8 @@ class LauncherTask(BaseTask):
                 self.log_info(f"点击启动器按钮: {box.name} {box}")
                 self.click(box, after_sleep=2)
                 return
-            update = self.ocr(match=["更新"], box=self.box_of_screen(0.55, 0.7, 1.0, 1.0))
+            update = self.ocr(match=LAUNCHER_UPDATE_PATTERN,
+                              box=self.box_of_screen(0.55, 0.7, 1.0, 1.0))
             if update:
                 now = time.time()
                 if update_seen_at is None:

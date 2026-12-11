@@ -180,6 +180,62 @@ class TestWelfare(TaskTestCase):
                 self.task._claim_mail()
         close.assert_not_called()
 
+    def test_battle_pass_f4_failure_raises_with_guide_hint(self):
+        # 2026-12-08 #680 实机：新手引导期间游戏吞 F4（键已发出、面板不弹），
+        # 三次重试失败后报错必须带取证截图与引导锁定提示，不能只留一句未识别
+        from ok import TaskDisabledException
+        boxes = [Box(0, 300, 200, 40, name='拜访希罗拉底'), Box(0, 380, 200, 40, name='前往因缘会馆')]
+        with mock.patch.object(self.task, 'send_key'), \
+                mock.patch.object(self.task, '_wait_until', return_value=False), \
+                mock.patch.object(self.task, 'screenshot') as shot, \
+                mock.patch.object(self.task, 'ocr', return_value=boxes):
+            with self.assertRaises(TaskDisabledException) as ctx:
+                self.task._claim_battle_pass()
+        self.assertIn('新手引导', str(ctx.exception), 'F4 失败报错要带引导锁定提示')
+        shot.assert_called_once_with('welfare_failed')
+
+    def test_guide_lock_hint_matches_intro_elements(self):
+        boxes = [Box(0, 300, 260, 40, name='现在可以骑乘飞行坐骑了！')]
+        with mock.patch.object(self.task, 'ocr', return_value=boxes):
+            hint = self.task._guide_lock_hint()
+        self.assertIn('新手引导', hint)
+        self.assertIn('帮会入口', hint)
+
+    def test_guide_lock_hint_empty_without_guide_elements(self):
+        boxes = [Box(0, 300, 120, 40, name='因缘等级'), Box(0, 500, 120, 40, name='设置')]
+        with mock.patch.object(self.task, 'ocr', return_value=boxes):
+            self.assertEqual(self.task._guide_lock_hint(), '', '普通主世界帧不应误报引导锁定')
+
+    def test_battle_pass_failure_does_not_block_mail(self):
+        # 战令面板打不开（F4 被吞）不应陪葬邮件领取（邮件走 Esc 菜单）；
+        # 邮件领完后战令错误仍要 raise（runner 统一重试机制不能丢）
+        from ok import TaskDisabledException
+        with mock.patch('tasks.welfare.is_admin', return_value=True), \
+                mock.patch.object(self.task, '_ensure_in_main_world'), \
+                mock.patch.object(self.task.hwnd, 'bring_to_front'), \
+                mock.patch.object(self.task, '_claim_battle_pass',
+                                  side_effect=TaskDisabledException('按 F4 后未识别到「帮会助力」面板')) as bp, \
+                mock.patch.object(self.task, '_claim_mail') as mail, \
+                mock.patch.object(self.task, '_wait_until', return_value=True):
+            with self.assertRaises(TaskDisabledException):
+                self.task.run()
+        bp.assert_called_once()
+        mail.assert_called_once()
+        items = {item['key']: item['status'] for item in self.task.info['DailyItems']}
+        self.assertEqual(items.get('帮会助力/战令'), 'failed', '战令失败要落子项状态')
+
+    def test_battle_pass_success_keeps_original_flow(self):
+        # 回归：战令成功时不额外 raise，行为与旧版一致
+        with mock.patch('tasks.welfare.is_admin', return_value=True), \
+                mock.patch.object(self.task, '_ensure_in_main_world'), \
+                mock.patch.object(self.task.hwnd, 'bring_to_front'), \
+                mock.patch.object(self.task, '_claim_battle_pass') as bp, \
+                mock.patch.object(self.task, '_claim_mail') as mail, \
+                mock.patch.object(self.task, '_wait_until', return_value=True):
+            self.task.run()
+        bp.assert_called_once()
+        mail.assert_called_once()
+
     def test_new_templates_hide_account_uid(self):
         for name in (BATTLE_PASS, BATTLE_PASS_CLAIMED, GUILD_MISSION, MAIL):
             self._set(name)

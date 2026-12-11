@@ -16,6 +16,7 @@ if str(ROOT) not in sys.path:
 import tasks.launcher as launcher_module
 from config import config, reset_saved_device_interaction
 from ok import og
+from ok.device.interaction import PynputInteraction
 from ok.task.exceptions import TaskDisabledException
 from ok.test.TaskTestCase import TaskTestCase
 from tasks.launcher import (GAME_CAPTURE_CONFIG, LAUNCHER_CAPTURE_CONFIG, LOGIN_PAGE_PATTERN,
@@ -146,15 +147,21 @@ class TestLauncherLoginPage(TaskTestCase):
         wait_process.assert_not_called()
 
     def test_launch_from_launcher_starts_launcher_then_waits_game(self):
+        calls = []
         with mock.patch.object(LauncherTask, '_find_process', return_value=None), \
                 mock.patch.object(LauncherTask, '_start_launcher') as start_launcher, \
                 mock.patch.object(LauncherTask, '_ensure_capture') as ensure_capture, \
-                mock.patch.object(LauncherTask, '_click_start') as click_start, \
+                mock.patch.object(LauncherTask, '_ensure_real_input',
+                                  side_effect=lambda **_: calls.append('input') or True) as ensure_input, \
+                mock.patch.object(LauncherTask, '_click_start_until_game_starts',
+                                  side_effect=lambda: calls.append('click') or True) as click_until, \
                 mock.patch.object(LauncherTask, '_wait_process', side_effect=[True, True]) as wait_process:
             self.task._launch_game_from_launcher()
         start_launcher.assert_called_once()
         ensure_capture.assert_called_once()
-        click_start.assert_called_once()
+        ensure_input.assert_called_once()
+        click_until.assert_called_once()
+        self.assertEqual(calls, ['input', 'click'], '必须先确认交互是 Pynput 再点「开始游戏」')
         self.assertEqual(wait_process.call_count, 2)
 
     def test_launch_waits_for_ui_process_not_bootstrap_shell(self):
@@ -163,7 +170,8 @@ class TestLauncherLoginPage(TaskTestCase):
         with mock.patch.object(LauncherTask, '_find_process', return_value=None), \
                 mock.patch.object(LauncherTask, '_start_launcher') as start_launcher, \
                 mock.patch.object(LauncherTask, '_ensure_capture'), \
-                mock.patch.object(LauncherTask, '_click_start'), \
+                mock.patch.object(LauncherTask, '_ensure_real_input'), \
+                mock.patch.object(LauncherTask, '_click_start_until_game_starts'), \
                 mock.patch.object(LauncherTask, '_wait_process', side_effect=[True, True]) as wait_process:
             self.task._launch_game_from_launcher()
         start_launcher.assert_called_once()
@@ -175,6 +183,34 @@ class TestLauncherLoginPage(TaskTestCase):
         # 同名启动器消歧：等待必须限定在本站安装根目录
         self.assertEqual(wait_process.call_args_list[0].kwargs.get('exe_path_prefix'),
                          self.task._launcher_root())
+
+    def test_launcher_ui_timeout_saves_screenshot_and_ocr(self):
+        # 12-03 #633 / 12-05 #666 的失败记录都只留一句「超时」+ 截图=无，现场画面
+        # 事后无从查证；启动器超时出口必须先落截图与全量 OCR
+        with mock.patch.object(LauncherTask, '_find_process', return_value=None), \
+                mock.patch.object(LauncherTask, '_start_launcher'), \
+                mock.patch.object(LauncherTask, '_wait_process', return_value=False), \
+                mock.patch.object(LauncherTask, 'screenshot') as screenshot, \
+                mock.patch.object(LauncherTask, 'ocr') as ocr:
+            with self.assertRaises(TaskDisabledException):
+                self.task._launch_game_from_launcher()
+        screenshot.assert_called_once()
+        ocr.assert_called_once()
+
+    def test_game_process_timeout_saves_screenshot_and_ocr(self):
+        # 点击后游戏进程始终没出现（12-05 #666）时同样要留证，别只写超时
+        with mock.patch.object(LauncherTask, '_find_process', return_value=None), \
+                mock.patch.object(LauncherTask, '_start_launcher'), \
+                mock.patch.object(LauncherTask, '_ensure_capture'), \
+                mock.patch.object(LauncherTask, '_ensure_real_input'), \
+                mock.patch.object(LauncherTask, '_click_start_until_game_starts'), \
+                mock.patch.object(LauncherTask, '_wait_process', side_effect=[True, False]), \
+                mock.patch.object(LauncherTask, 'screenshot') as screenshot, \
+                mock.patch.object(LauncherTask, 'ocr') as ocr:
+            with self.assertRaises(TaskDisabledException):
+                self.task._launch_game_from_launcher()
+        screenshot.assert_called_once()
+        ocr.assert_called_once()
 
     def test_launcher_capture_targets_ui_process_with_title(self):
         windows = LAUNCHER_CAPTURE_CONFIG['windows']
@@ -230,6 +266,101 @@ class TestLauncherLoginPage(TaskTestCase):
         self.assertEqual(ocr.call_count, 3, '应先看到更新提示继续等待，更新结束后才点击开始')
         click.assert_called_once()
         self.assertIs(click.call_args.args[0], start_box)
+
+    def _fake_input(self):
+        """构造一个真实的 PynputInteraction 实例（不依赖窗口/管理员）。"""
+        return PynputInteraction(mock.Mock(), mock.Mock())
+
+    def test_ensure_real_input_waits_for_async_pynput_switch(self):
+        # 2026-12-05 实机 #666 回归：ensure_capture 返回后 interaction 实例还要等
+        # RefreshAdb 线程的 do_start 异步替换；抢在这之前点「开始游戏」会退回
+        # PostMessage，HYP.exe 不响应 → 空等 600s。
+        fake_executor = mock.Mock()
+        fake_executor.interaction = mock.Mock(spec=[])  # 还不是 Pynput
+        device_manager = mock.Mock()
+        device_manager.config = {'interaction': 'PostMessage'}
+
+        def switch(_name):
+            fake_executor.interaction = self._fake_input()  # do_start 完成
+
+        device_manager.set_interaction.side_effect = switch
+        fake_executor.device_manager = device_manager
+        with mock.patch.object(type(self.task), 'executor',
+                               new_callable=mock.PropertyMock, return_value=fake_executor), \
+                mock.patch.object(LauncherTask, '_safe_sleep'):
+            ready = self.task._ensure_real_input(timeout=5)
+        self.assertTrue(ready, '交互切到 Pynput 后必须返回就绪')
+        device_manager.set_interaction.assert_called()
+        self.assertEqual(device_manager.set_interaction.call_args.args[0], 'Pynput')
+
+    def test_ensure_real_input_forces_switch_when_config_already_pynput(self):
+        # 框架 set_interaction 在配置值已经等于目标名时整段跳过（config.py 注释），
+        # 这时必须先改配置值再切，否则永远切不过去 → 点击一直走 PostMessage
+        fake_executor = mock.Mock()
+        fake_executor.interaction = mock.Mock(spec=[])
+        device_manager = mock.Mock()
+        device_manager.config = {'interaction': 'Pynput'}
+        device_manager.hwnd_window = mock.Mock()
+        device_manager.capture_method = mock.Mock()
+        fake_executor.device_manager = device_manager
+        seen = []
+
+        def record(_name):
+            seen.append(device_manager.config['interaction'])
+
+        device_manager.set_interaction.side_effect = record
+        with mock.patch.object(type(self.task), 'executor',
+                               new_callable=mock.PropertyMock, return_value=fake_executor), \
+                mock.patch.object(LauncherTask, '_safe_sleep'):
+            ready = self.task._ensure_real_input(timeout=0.2)
+        self.assertTrue(seen, '必须尝试强制切换')
+        self.assertEqual(seen[0], 'PostMessage', '配置值相同时必须先改成别的名字才能触发重建')
+        self.assertTrue(ready, '切换超时必须兜底直接换上 Pynput 实例')
+
+    def test_click_start_reclicks_when_launcher_ignores_click(self):
+        # 12-05：点完就只等进程，一次性没点进去就白等 600s；现在没反应就重点
+        with mock.patch.object(LauncherTask, '_click_start') as click_start, \
+                mock.patch.object(LauncherTask, '_wait_game_started',
+                                  side_effect=[False, False, True]) as wait_started, \
+                mock.patch.object(LauncherTask, '_launcher_updating', return_value=False), \
+                mock.patch.object(LauncherTask, '_ensure_real_input') as ensure_input:
+            started = self.task._click_start_until_game_starts(verify_timeout=1, attempts=3)
+        self.assertTrue(started)
+        self.assertEqual(click_start.call_count, 3, '点不进去必须重点')
+        self.assertEqual(wait_started.call_count, 3)
+        self.assertEqual(ensure_input.call_count, 2, '每次重点前都要重新确认交互已就绪')
+
+    def test_click_start_does_not_reclick_while_launcher_updating(self):
+        # 启动器在更新时重复点「开始游戏」会干扰更新，只能等
+        with mock.patch.object(LauncherTask, '_click_start') as click_start, \
+                mock.patch.object(LauncherTask, '_wait_game_started', return_value=False), \
+                mock.patch.object(LauncherTask, '_launcher_updating', return_value=True):
+            started = self.task._click_start_until_game_starts(verify_timeout=1, attempts=3)
+        self.assertFalse(started)
+        click_start.assert_called_once()
+
+    def test_wait_game_started_detects_process_or_hidden_launcher(self):
+        with mock.patch.object(LauncherTask, '_find_process', return_value=object()), \
+                mock.patch.object(LauncherTask, '_safe_sleep'):
+            self.assertTrue(self.task._wait_game_started(1), '游戏进程出现即算点击生效')
+        with mock.patch.object(LauncherTask, '_find_process', return_value=None), \
+                mock.patch.object(LauncherTask, '_launcher_window_visible', return_value=False), \
+                mock.patch.object(LauncherTask, '_safe_sleep'):
+            self.assertTrue(self.task._wait_game_started(1), '启动器自己隐藏（在起游戏）也算生效')
+        with mock.patch.object(LauncherTask, '_find_process', return_value=None), \
+                mock.patch.object(LauncherTask, '_launcher_window_visible', return_value=True), \
+                mock.patch.object(LauncherTask, '_safe_sleep'):
+            self.assertFalse(self.task._wait_game_started(0.2), '窗口还在、进程没起 = 这一下没点进去')
+
+    def test_attach_game_waits_for_real_input(self):
+        with mock.patch.object(LauncherTask, 'hwnd', mock.Mock()), \
+                mock.patch.object(LauncherTask, '_ensure_capture'), \
+                mock.patch.object(LauncherTask, '_wait_connection'), \
+                mock.patch.object(LauncherTask, '_ensure_real_input') as ensure_input, \
+                mock.patch.object(launcher_module.og.app.start_controller,
+                                  'check_resolution', return_value=None):
+            self.task._attach_game()
+        ensure_input.assert_called_once()
 
     def test_auto_start_registered_as_enable_after_start(self):
         self.assertIn(['tasks.launcher', 'AutoStartGameTask'], config['onetime_tasks'],
